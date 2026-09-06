@@ -1,21 +1,29 @@
-"""Phase 5-7 — the embedded store, now write-ahead logged and crash-recoverable.
+"""The top-level engines, wiring every layer together.
 
-Layout on disk: page 0 is a fixed header page (the bootstrapping trick from
-spec §9/Phase 9 — the engine has to find its own metadata before it knows
-anything else) holding the root page ids of the heap file and the index.
+``Engine`` owns the storage stack — disk manager, buffer pool, WAL, lock table,
+recovery, transactions — and a fixed header at page 0 holding a handful of
+uint32 slots. That header is the bootstrapping trick from spec §9/Phase 9: the
+engine has to be able to find its own metadata before it knows anything else,
+so its location is hardcoded rather than looked up.
 
-    key --[B+Tree]--> RID --[HeapFile]--> value bytes
+Two things are built on it:
+
+  * ``MiniDBKV``  — the Tier 1 embedded key-value store
+  * ``Database``  — the Tier 2 relational database (see catalog/ and sql/)
 
 Every page change is logged before the page may reach disk, and every commit
-forces the log, so an open() after a hard kill replays committed work and rolls
-back everything else.
+forces the log, so opening a file after a hard kill replays committed work and
+rolls back everything else.
 """
 import logging
 import struct
 from contextlib import contextmanager
+from dataclasses import dataclass
 
+from .catalog.catalog import Catalog
 from .config import DEFAULT_BUFFER_POOL_FRAMES, LOCK_WAIT_TIMEOUT_MS, MAX_RECORD_SIZE
 from .errors import StorageError
+from .sql.ast import SelectStmt
 from .index.bplus_tree import BPlusTree
 from .recovery.recovery_manager import RecoveryManager
 from .storage.buffer_pool import BufferPoolManager
@@ -30,23 +38,21 @@ logger = logging.getLogger("minidb.engine")
 
 HEADER_PAGE_ID = 0
 MAGIC = b"MDB1"
-OFF_MAGIC = HEADER_SIZE             # 21
-OFF_HEAP_ROOT = OFF_MAGIC + 4       # 25
-OFF_INDEX_META = OFF_HEAP_ROOT + 4  # 29
+OFF_MAGIC = HEADER_SIZE        # 21
+OFF_KIND = OFF_MAGIC + 4       # 25
+OFF_SLOTS = OFF_KIND + 1       # 26
+
+KIND_KV = 1
+KIND_SQL = 2
 
 MAX_VALUE_SIZE = MAX_RECORD_SIZE
 
 
-class MiniDBKV:
-    """A persistent, crash-safe, ordered key-value store.
+class Engine:
+    """Storage stack plus a slotted header page. Subclasses say what the slots mean."""
 
-    Keys are byte strings ordered lexicographically (see
-    ``minidb.encode_int_key`` for storing integers in that order). Values are
-    opaque bytes up to MAX_VALUE_SIZE.
-
-    Writes run in a transaction: pass one explicitly to group several writes,
-    or let each call auto-commit on its own.
-    """
+    KIND = 0
+    KIND_NAME = "minidb"
 
     def __init__(
         self,
@@ -74,44 +80,61 @@ class MiniDBKV:
             if self.log.end_lsn > FIRST_LSN:
                 self.recovery.recover()
             if self.disk.num_pages == 0:
-                heap_root, index_meta = self._bootstrap()
+                with self._write_txn():
+                    header = self.bpm.new_page()
+                    if header.page_id != HEADER_PAGE_ID:
+                        raise StorageError(
+                            f"header must be page {HEADER_PAGE_ID}, got {header.page_id}"
+                        )
+                    header.page_type = PageType.CATALOG
+                    header.data[OFF_MAGIC:OFF_MAGIC + 4] = MAGIC
+                    header.data[OFF_KIND] = self.KIND
+                    self.bpm.unpin_page(HEADER_PAGE_ID, is_dirty=True)
+                    self._bootstrap()
             else:
-                heap_root, index_meta = self._read_header()
-            self.heap = HeapFile(self.bpm, first_page_id=heap_root)
-            self.index = BPlusTree(self.bpm, meta_page_id=index_meta)
+                self._check_header()
+                self._load()
         except Exception:
             self.disk.close()  # don't strand the file handle on a failed open
             self._closed = True
             raise
 
-    # ----------------------------------------------------------- bootstrap
+    # ------------------------------------------------------------- header
 
-    def _bootstrap(self) -> tuple[int, int]:
-        with self._write_txn() as txn:
-            header = self.bpm.new_page()
-            if header.page_id != HEADER_PAGE_ID:
-                raise StorageError(f"header must be page {HEADER_PAGE_ID}, got {header.page_id}")
-            header.page_type = PageType.CATALOG
-            heap = HeapFile(self.bpm)
-            index = BPlusTree(self.bpm)
-            header.data[OFF_MAGIC:OFF_MAGIC + 4] = MAGIC
-            struct.pack_into(
-                "<II", header.data, OFF_HEAP_ROOT, heap.first_page_id, index.meta_page_id
-            )
-            self.bpm.unpin_page(HEADER_PAGE_ID, is_dirty=True)
-        logger.debug("bootstrapped: heap=%d index=%d", heap.first_page_id, index.meta_page_id)
-        return heap.first_page_id, index.meta_page_id
-
-    def _read_header(self) -> tuple[int, int]:
+    def _check_header(self) -> None:
         header = self.bpm.fetch_page(HEADER_PAGE_ID)
         try:
             if bytes(header.data[OFF_MAGIC:OFF_MAGIC + 4]) != MAGIC:
                 raise StorageError(f"{self.path} is not a MiniDB file")
-            return struct.unpack_from("<II", header.data, OFF_HEAP_ROOT)
+            if header.data[OFF_KIND] != self.KIND:
+                raise StorageError(
+                    f"{self.path} is not a {self.KIND_NAME} file "
+                    f"(header says kind {header.data[OFF_KIND]})"
+                )
         finally:
             self.bpm.unpin_page(HEADER_PAGE_ID, is_dirty=False)
 
-    # --------------------------------------------------------- transactions
+    def _slot(self, index: int) -> int:
+        header = self.bpm.fetch_page(HEADER_PAGE_ID)
+        try:
+            return struct.unpack_from("<I", header.data, OFF_SLOTS + 4 * index)[0]
+        finally:
+            self.bpm.unpin_page(HEADER_PAGE_ID, is_dirty=False)
+
+    def _set_slot(self, index: int, value: int) -> None:
+        header = self.bpm.fetch_page(HEADER_PAGE_ID)
+        struct.pack_into("<I", header.data, OFF_SLOTS + 4 * index, value)
+        self.bpm.unpin_page(HEADER_PAGE_ID, is_dirty=True)
+
+    def _bootstrap(self) -> None:
+        """Create the on-disk structures for a brand new file."""
+        raise NotImplementedError
+
+    def _load(self) -> None:
+        """Attach to the structures an existing file already has."""
+        raise NotImplementedError
+
+    # -------------------------------------------------------- transactions
 
     def begin(self) -> Transaction:
         return self.txns.begin()
@@ -124,7 +147,7 @@ class MiniDBKV:
 
     @contextmanager
     def transaction(self):
-        """with kv.transaction() as txn: ... — commits on exit, aborts on exception."""
+        """with db.transaction() as txn: ... — commits on exit, aborts on exception."""
         txn = self.txns.begin()
         prior, self.bpm.current_txn = self.bpm.current_txn, txn
         try:
@@ -159,6 +182,61 @@ class MiniDBKV:
             return
         with self.transaction() as auto:
             yield auto
+
+    # ----------------------------------------------------------- lifecycle
+
+    def flush(self) -> None:
+        """Make everything written so far durable."""
+        self.bpm.flush_all()
+        self.disk.fsync()
+        self.log.flush()
+
+    def close(self) -> None:
+        if not self._closed:
+            self.flush()
+            self.log.close()
+            self.disk.close()
+            self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class MiniDBKV(Engine):
+    """A persistent, crash-safe, ordered key-value store.
+
+        key --[B+Tree]--> RID --[HeapFile]--> value bytes
+
+    Keys are byte strings ordered lexicographically (see ``minidb.encode_int_key``
+    for storing integers in that order). Values are opaque bytes up to
+    MAX_VALUE_SIZE.
+
+    Writes run in a transaction: pass one explicitly to group several writes, or
+    let each call auto-commit on its own.
+    """
+
+    KIND = KIND_KV
+    KIND_NAME = "key-value store"
+
+    SLOT_HEAP = 0
+    SLOT_INDEX = 1
+
+    def _bootstrap(self) -> None:
+        self.heap = HeapFile(self.bpm)
+        self.index = BPlusTree(self.bpm)
+        self._set_slot(self.SLOT_HEAP, self.heap.first_page_id)
+        self._set_slot(self.SLOT_INDEX, self.index.meta_page_id)
+        logger.debug(
+            "bootstrapped kv: heap=%d index=%d",
+            self.heap.first_page_id, self.index.meta_page_id,
+        )
+
+    def _load(self) -> None:
+        self.heap = HeapFile(self.bpm, first_page_id=self._slot(self.SLOT_HEAP))
+        self.index = BPlusTree(self.bpm, meta_page_id=self._slot(self.SLOT_INDEX))
 
     # ---------------------------------------------------------------- reads
 
@@ -224,23 +302,82 @@ class MiniDBKV:
             self.heap.delete_record(rid)
             return True
 
-    # ------------------------------------------------------------ lifecycle
 
-    def flush(self) -> None:
-        """Make everything written so far durable."""
-        self.bpm.flush_all()
-        self.disk.fsync()
-        self.log.flush()
+@dataclass
+class Result:
+    """What one statement produced: named columns and the rows under them."""
 
-    def close(self) -> None:
-        if not self._closed:
-            self.flush()
-            self.log.close()
-            self.disk.close()
-            self._closed = True
+    columns: list[str]
+    rows: list[list]
 
-    def __enter__(self) -> "MiniDBKV":
-        return self
+    @property
+    def rowcount(self) -> int:
+        return len(self.rows)
 
-    def __exit__(self, *exc) -> None:
-        self.close()
+    def __iter__(self):
+        return iter(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+
+class Database(Engine):
+    """The relational engine: SQL in, rows out.
+
+        db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+        db.execute("INSERT INTO users VALUES (1, 'ada')")
+        db.execute("SELECT name FROM users WHERE id = 1").rows   # [['ada']]
+
+    Each statement runs in its own transaction unless one is passed in, so a
+    multi-statement change can be made atomic by opening a transaction first.
+    """
+
+    KIND = KIND_SQL
+    KIND_NAME = "SQL database"
+
+    SLOT_CATALOG = 0
+
+    def _bootstrap(self) -> None:
+        self.catalog = Catalog(self.bpm)
+        self._set_slot(self.SLOT_CATALOG, self.catalog.heap_page_id)
+        logger.debug("bootstrapped sql database: catalog=%d", self.catalog.heap_page_id)
+
+    def _load(self) -> None:
+        self.catalog = Catalog(self.bpm, heap_page_id=self._slot(self.SLOT_CATALOG))
+
+    def execute(self, sql: str, txn: Transaction | None = None) -> Result:
+        """Parse, plan and run one statement."""
+        from .sql.parser import parse
+        from .sql.planner import plan
+
+        statement = parse(sql)
+        read_only = isinstance(statement, SelectStmt)
+        try:
+            if read_only:
+                with self._scope(txn, LockMode.SHARED):
+                    return self._run(plan(statement, self.catalog))
+            with self._write_txn(txn):
+                return self._run(plan(statement, self.catalog))
+        except Exception:
+            if not read_only:
+                # A rolled-back CREATE or DROP must not linger in the in-memory view.
+                self.catalog.reload()
+            raise
+
+    def _run(self, operator) -> Result:
+        # ponytail: rows are materialised rather than streamed, so a result set
+        # never outlives the transaction that produced it. Stream with an explicit
+        # cursor object if result sets ever get big enough to matter.
+        rows = [row.values for row in operator]
+        return Result(operator.desc.labels(), rows)
+
+    def explain(self, sql: str) -> str:
+        """The physical plan for a statement, without running it."""
+        from .sql.parser import parse
+        from .sql.planner import explain as render, plan
+
+        return render(plan(parse(sql), self.catalog))
+
+    @property
+    def tables(self) -> list[str]:
+        return self.catalog.table_names()

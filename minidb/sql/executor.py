@@ -1,0 +1,406 @@
+"""Phase 12 — Volcano/iterator execution.
+
+Every operator implements open()/next()/close(). next() pulls one row at a time
+from its children, so an operator never knows or cares whether its input is a
+table scan, an index scan, or another join — that composability is the whole
+point of the model, and it is the one Postgres's executor actually uses.
+
+Predicates follow SQL's three-valued logic: comparing against NULL yields
+unknown, and WHERE keeps a row only when its predicate is definitely true.
+"""
+import logging
+from dataclasses import dataclass, field
+
+from ..catalog.catalog import DataType, Table, coerce
+from ..errors import ExecutionError, PlanError
+from ..types import RID
+from .ast import BinaryExpr, ColumnRef, IsNullExpr, Literal, Star, UnaryExpr
+
+logger = logging.getLogger("minidb.sql")
+
+
+@dataclass
+class Row:
+    values: list
+    rid: RID | None = None       # set by single-table scans; UPDATE/DELETE need it
+
+
+@dataclass
+class RowDesc:
+    """Which (table alias, column name) each position of a row holds."""
+
+    columns: list[tuple[str | None, str]] = field(default_factory=list)
+
+    def resolve(self, ref: ColumnRef) -> int:
+        matches = [
+            i for i, (table, name) in enumerate(self.columns)
+            if name.lower() == ref.name.lower()
+            and (ref.table is None or (table or "").lower() == ref.table.lower())
+        ]
+        if not matches:
+            raise PlanError(f"no such column: {ref}")
+        if len(matches) > 1:
+            raise PlanError(f"ambiguous column {ref}; qualify it with a table name")
+        return matches[0]
+
+    def labels(self) -> list[str]:
+        return [name for _table, name in self.columns]
+
+    def __add__(self, other: "RowDesc") -> "RowDesc":
+        return RowDesc(self.columns + other.columns)
+
+
+# --------------------------------------------------------------- evaluation
+
+def _compare(op: str, left, right) -> bool | None:
+    if left is None or right is None:
+        return None      # unknown, per SQL's three-valued logic
+    if isinstance(left, str) != isinstance(right, str):
+        # Comparing a text column against a number: coerce so 'x' = 1 is False
+        # rather than a TypeError out of Python.
+        left, right = str(left), str(right)
+    if op == "=":
+        return left == right
+    if op == "<>":
+        return left != right
+    if op == "<":
+        return left < right
+    if op == "<=":
+        return left <= right
+    if op == ">":
+        return left > right
+    if op == ">=":
+        return left >= right
+    raise PlanError(f"unsupported operator {op!r}")
+
+
+def evaluate(expr, row: Row, desc: RowDesc):
+    if isinstance(expr, Literal):
+        return expr.value
+    if isinstance(expr, ColumnRef):
+        return row.values[desc.resolve(expr)]
+    if isinstance(expr, IsNullExpr):
+        is_null = evaluate(expr.operand, row, desc) is None
+        return (not is_null) if expr.negated else is_null
+    if isinstance(expr, UnaryExpr):
+        value = evaluate(expr.operand, row, desc)
+        if expr.op == "NOT":
+            return None if value is None else not value
+        raise PlanError(f"unsupported unary operator {expr.op!r}")
+    if isinstance(expr, BinaryExpr):
+        if expr.op == "AND":
+            left = evaluate(expr.left, row, desc)
+            if left is False:
+                return False
+            right = evaluate(expr.right, row, desc)
+            if right is False:
+                return False
+            return None if left is None or right is None else True
+        if expr.op == "OR":
+            left = evaluate(expr.left, row, desc)
+            if left is True:
+                return True
+            right = evaluate(expr.right, row, desc)
+            if right is True:
+                return True
+            return None if left is None or right is None else False
+        return _compare(
+            expr.op, evaluate(expr.left, row, desc), evaluate(expr.right, row, desc)
+        )
+    raise PlanError(f"cannot evaluate {type(expr).__name__}")
+
+
+def holds(expr, row: Row, desc: RowDesc) -> bool:
+    """A WHERE clause keeps a row only when the predicate is definitely true."""
+    return evaluate(expr, row, desc) is True
+
+
+def validate(expr, desc: RowDesc) -> None:
+    """Resolve every column reference up front.
+
+    Without this an unknown or ambiguous column only fails once a row reaches
+    the expression, so the same query would raise against a populated table and
+    quietly succeed against an empty one.
+    """
+    if expr is None:
+        return
+    if isinstance(expr, ColumnRef):
+        desc.resolve(expr)
+    elif isinstance(expr, BinaryExpr):
+        validate(expr.left, desc)
+        validate(expr.right, desc)
+    elif isinstance(expr, UnaryExpr):
+        validate(expr.operand, desc)
+    elif isinstance(expr, IsNullExpr):
+        validate(expr.operand, desc)
+
+
+# ---------------------------------------------------------------- operators
+
+class Operator:
+    """open() / next() / close(), the Volcano interface."""
+
+    desc: RowDesc
+
+    def __init__(self):
+        self._rows = None
+
+    def _produce(self):
+        raise NotImplementedError
+
+    def open(self) -> None:
+        self._rows = self._produce()
+
+    def next(self) -> Row | None:
+        if self._rows is None:
+            raise ExecutionError(f"{type(self).__name__}.next() before open()")
+        return next(self._rows, None)
+
+    def close(self) -> None:
+        self._rows = None
+
+    def __iter__(self):
+        self.open()
+        try:
+            while (row := self.next()) is not None:
+                yield row
+        finally:
+            self.close()
+
+
+class SeqScanOp(Operator):
+    """Every live row of a table, in heap order."""
+
+    def __init__(self, table: Table, alias: str | None = None):
+        super().__init__()
+        self.table = table
+        self.alias = alias or table.name
+        self.desc = RowDesc([(self.alias, c.name) for c in table.schema.columns])
+
+    def _produce(self):
+        for rid, values in self.table.scan():
+            yield Row(values, rid)
+
+
+class IndexScanOp(Operator):
+    """Walk the primary-key B+Tree instead of the whole heap.
+
+    `low`/`high` are inclusive bounds on the key column; both None would be a
+    full ordered walk, which the planner only picks when ordering by that column.
+    """
+
+    def __init__(self, table: Table, alias: str | None = None, low=None, high=None):
+        super().__init__()
+        self.table = table
+        self.alias = alias or table.name
+        self.low, self.high = low, high
+        self.desc = RowDesc([(self.alias, c.name) for c in table.schema.columns])
+
+    def _produce(self):
+        if self.low is not None and self.low == self.high:
+            found = self.table.lookup(self.low)
+            if found is not None:
+                yield Row(found[1], found[0])
+            return
+        for rid, values in self.table.range(self.low, self.high):
+            yield Row(values, rid)
+
+
+class FilterOp(Operator):
+    def __init__(self, child: Operator, predicate):
+        super().__init__()
+        self.child = child
+        self.predicate = predicate
+        self.desc = child.desc
+        validate(predicate, self.desc)
+
+    def _produce(self):
+        for row in self.child:
+            if holds(self.predicate, row, self.desc):
+                yield row
+
+
+class ProjectOp(Operator):
+    def __init__(self, child: Operator, items):
+        super().__init__()
+        self.child = child
+        self.exprs, columns = [], []
+        for item in items:
+            if isinstance(item.expr, Star):
+                for i, (table, name) in enumerate(child.desc.columns):
+                    if item.expr.table is None or (table or "").lower() == item.expr.table.lower():
+                        self.exprs.append(("index", i))
+                        columns.append((table, name))
+                if item.expr.table is not None and not columns:
+                    raise PlanError(f"no such table in this query: {item.expr.table}")
+            else:
+                validate(item.expr, child.desc)
+                self.exprs.append(("expr", item.expr))
+                label = item.alias or (
+                    item.expr.name if isinstance(item.expr, ColumnRef) else "?column?"
+                )
+                table = item.expr.table if isinstance(item.expr, ColumnRef) else None
+                columns.append((table, label))
+        self.desc = RowDesc(columns)
+
+    def _produce(self):
+        for row in self.child:
+            values = [
+                row.values[payload] if kind == "index" else evaluate(payload, row, self.child.desc)
+                for kind, payload in self.exprs
+            ]
+            yield Row(values, row.rid)
+
+
+class NestedLoopJoinOp(Operator):
+    """For every left row, rescan the right side. O(n*m), and the only join the
+    spec's MVP asks for — hash and merge joins are Tier 3."""
+
+    def __init__(self, left: Operator, right: Operator, predicate=None):
+        super().__init__()
+        self.left, self.right, self.predicate = left, right, predicate
+        self.desc = left.desc + right.desc
+        validate(predicate, self.desc)
+
+    def _produce(self):
+        # ponytail: the inner side is re-scanned per outer row. Materialise it or
+        # build a hash table if joins ever get big.
+        for left_row in self.left:
+            for right_row in self.right:
+                joined = Row(left_row.values + right_row.values)
+                if self.predicate is None or holds(self.predicate, joined, self.desc):
+                    yield joined
+
+
+class SortOp(Operator):
+    def __init__(self, child: Operator, key_index: int, descending: bool = False):
+        super().__init__()
+        self.child, self.key_index, self.descending = child, key_index, descending
+        self.desc = child.desc
+
+    def _produce(self):
+        rows = list(self.child)
+        # NULLs sort last ascending, first descending — one consistent rule, and
+        # it keeps None out of Python's comparison operators entirely.
+        rows.sort(
+            key=lambda r: (r.values[self.key_index] is None,
+                           _SortKey(r.values[self.key_index])),
+            reverse=self.descending,
+        )
+        yield from rows
+
+
+@dataclass(frozen=True)
+class _SortKey:
+    """Orders mixed types without raising: group by type name, then by value."""
+
+    value: object
+
+    def __lt__(self, other: "_SortKey") -> bool:
+        a, b = self.value, other.value
+        if a is None or b is None:
+            return False
+        if isinstance(a, str) != isinstance(b, str):
+            return type(a).__name__ < type(b).__name__
+        return a < b
+
+
+class LimitOp(Operator):
+    def __init__(self, child: Operator, count: int):
+        super().__init__()
+        self.child, self.count = child, count
+        self.desc = child.desc
+
+    def _produce(self):
+        if self.count <= 0:
+            return
+        for i, row in enumerate(self.child, start=1):
+            yield row
+            if i >= self.count:
+                return
+
+
+# ---------------------------------------------------------------------- DML
+
+class InsertOp(Operator):
+    def __init__(self, table: Table, column_order: list[int] | None, rows: list[list]):
+        super().__init__()
+        self.table, self.column_order, self.rows = table, column_order, rows
+        self.desc = RowDesc([(None, "inserted")])
+
+    def _produce(self):
+        ncols = len(self.table.schema.columns)
+        count = 0
+        for literals in self.rows:
+            values = [None] * ncols
+            targets = self.column_order if self.column_order is not None else list(range(ncols))
+            if len(literals) != len(targets):
+                raise ExecutionError(
+                    f"table {self.table.name!r} expects {len(targets)} values, "
+                    f"got {len(literals)}"
+                )
+            for position, expr in zip(targets, literals):
+                if not isinstance(expr, Literal):
+                    raise ExecutionError("INSERT values must be literals")
+                values[position] = expr.value
+            self.table.insert(values)
+            count += 1
+        yield Row([count])
+
+
+class DeleteOp(Operator):
+    def __init__(self, table: Table, child: Operator):
+        super().__init__()
+        self.table, self.child = table, child
+        self.desc = RowDesc([(None, "deleted")])
+
+    def _produce(self):
+        # Materialise first: deleting while the scan is still walking the heap
+        # would be modifying the collection under the iterator.
+        victims = [(row.rid, row.values) for row in self.child]
+        for rid, values in victims:
+            self.table.delete(rid, values)
+        yield Row([len(victims)])
+
+
+class UpdateOp(Operator):
+    def __init__(self, table: Table, child: Operator, assignments: list[tuple[int, object]]):
+        super().__init__()
+        self.table, self.child, self.assignments = table, child, assignments
+        self.desc = RowDesc([(None, "updated")])
+        for _position, expr in assignments:
+            validate(expr, child.desc)
+
+    def _produce(self):
+        targets = [(row.rid, row.values) for row in self.child]
+        child_desc = self.child.desc
+        for rid, values in targets:
+            new_values = list(values)
+            for position, expr in self.assignments:
+                column = self.table.schema.columns[position]
+                raw = evaluate(expr, Row(values), child_desc)
+                new_values[position] = coerce(column.type, raw)
+                if new_values[position] is None and not column.nullable:
+                    raise ExecutionError(f"column {column.name!r} is NOT NULL")
+            self.table.update(rid, values, new_values)
+        yield Row([len(targets)])
+
+
+class DDLOp(Operator):
+    """CREATE / DROP: no rows in, one status row out."""
+
+    def __init__(self, action, label: str):
+        super().__init__()
+        self.action, self.label = action, label
+        self.desc = RowDesc([(None, "status")])
+
+    def _produce(self):
+        self.action()
+        yield Row([self.label])
+
+
+__all__ = [
+    "DDLOp", "DeleteOp", "FilterOp", "IndexScanOp", "InsertOp", "LimitOp",
+    "NestedLoopJoinOp", "Operator", "ProjectOp", "Row", "RowDesc", "SeqScanOp",
+    "SortOp", "UpdateOp", "DataType", "evaluate", "holds", "validate",
+]

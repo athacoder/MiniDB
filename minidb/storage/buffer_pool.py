@@ -67,6 +67,8 @@ class BufferPoolManager:
         self._lru: OrderedDict[int, None] = OrderedDict()  # evictable frames, oldest first
         self._lock = threading.RLock()
         self._local = threading.local()
+        self.hits = 0      # served from cache
+        self.misses = 0    # had to read the page off disk
 
     @property
     def num_frames(self) -> int:
@@ -168,6 +170,7 @@ class BufferPoolManager:
         with self._lock:
             frame_id = self._page_table.get(page_id)
             if frame_id is not None:
+                self.hits += 1
                 frame = self._frames[frame_id]
                 if frame.pin_count == 0:
                     frame.before_image = bytes(frame.page.data)
@@ -175,6 +178,7 @@ class BufferPoolManager:
                 self._lru.pop(frame_id, None)
                 return frame.page
 
+            self.misses += 1
             frame_id = self._victim_frame()
             data = self.disk.read_page(page_id)
             frame = self._frames[frame_id]
@@ -242,6 +246,14 @@ class BufferPoolManager:
         with self._lock:
             frame_id = self._page_table.get(page_id)
             return 0 if frame_id is None else self._frames[frame_id].pin_count
+
+    @property
+    def hit_rate(self) -> float:
+        total = self.hits + self.misses
+        return self.hits / total if total else 0.0
+
+    def reset_stats(self) -> None:
+        self.hits = self.misses = 0
 
     def is_cached(self, page_id: int) -> bool:
         with self._lock:
