@@ -5,7 +5,7 @@ import threading
 
 from ..config import PAGE_SIZE
 from ..errors import CorruptPageError, PageNotFoundError
-from .page import compute_checksum, OFF_CHECKSUM
+from .page import blank_page_bytes, compute_checksum, OFF_CHECKSUM
 
 logger = logging.getLogger("minidb.storage")
 
@@ -89,10 +89,7 @@ class DiskManager:
         with self._lock:
             page_id = self._num_pages
             self._num_pages += 1
-        blank = bytearray(PAGE_SIZE)
-        blank[0:4] = page_id.to_bytes(4, "little")
-        blank[OFF_CHECKSUM:OFF_CHECKSUM + 4] = compute_checksum(blank).to_bytes(4, "little")
-        self._write_at(page_id * PAGE_SIZE, bytes(blank))
+        self._write_at(page_id * PAGE_SIZE, blank_page_bytes(page_id))
         logger.debug("allocate_page %d", page_id)
         return page_id
 

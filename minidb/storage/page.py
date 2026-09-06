@@ -58,6 +58,19 @@ def compute_checksum(data) -> int:
     return zlib.crc32(bytes(data[HEADER_SIZE:PAGE_SIZE])) & 0xFFFFFFFF
 
 
+def blank_page_bytes(page_id: int) -> bytes:
+    """The exact bytes a freshly allocated page holds on disk.
+
+    DiskManager.allocate_page and BufferPoolManager.new_page must agree on this
+    down to the byte: the WAL logs a new page as a diff against it, so any
+    disagreement would leave redo restoring only part of the page.
+    """
+    buf = bytearray(PAGE_SIZE)
+    struct.pack_into("<I", buf, OFF_PAGE_ID, page_id)
+    struct.pack_into("<I", buf, OFF_CHECKSUM, compute_checksum(buf))
+    return bytes(buf)
+
+
 class Page:
     """A mutable 4096-byte page. Header fields read/write directly into the buffer."""
 
