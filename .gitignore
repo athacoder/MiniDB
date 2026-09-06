@@ -10,3 +10,4 @@ venv/
 *.db
 *.wal
 .coverage
+demo_data/
