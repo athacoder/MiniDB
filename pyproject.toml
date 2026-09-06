@@ -15,3 +15,18 @@ dev = [
     "hypothesis>=6.0",
     "pytest-benchmark>=4.0",
 ]
+
+[project.scripts]
+minidb = "minidb.cli:main"
+
+[project.urls]
+Repository = "https://github.com/athacoder/MiniDB"
+
+# Only the engine ships. tests/ and scripts/ are top-level directories that
+# setuptools would otherwise discover and install into site-packages.
+[tool.setuptools.packages.find]
+include = ["minidb*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]

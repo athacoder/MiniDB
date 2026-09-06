@@ -94,7 +94,7 @@ with MiniDBKV("store.db") as kv:
 ### REPL
 
 ```bash
-python -m minidb.cli company.db
+python -m minidb.cli company.db      # or just `minidb company.db` after installing
 ```
 
 ```
