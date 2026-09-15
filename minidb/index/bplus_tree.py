@@ -93,7 +93,7 @@ def _encode(page, entries) -> bool:
         return False
     # ponytail: whole-node decode/encode per mutation instead of in-place slot
     # shifting — O(fanout) memcpy, invisible next to the page I/O it replaces.
-    page.data[BODY_START:PAGE_SIZE] = bytes(CAPACITY)
+    page.data[BODY_START:PAGE_SIZE] = bytes(PAGE_SIZE - BODY_START)
     ptr = PAGE_SIZE
     for i, (key, value) in enumerate(entries):
         ptr -= len(key)
@@ -107,16 +107,21 @@ def _encode(page, entries) -> bool:
     return True
 
 
-def _split_index(entries, slot_size: int) -> int:
-    """First index where the left side holds more than half the bytes."""
+def _straddle_index(entries, slot_size: int) -> int:
+    """Index of the entry whose bytes straddle the node's midpoint.
+
+    Splitting around it keeps each half within one entry of half the bytes, which
+    is what keeps both above MIN_USED. On an internal split that entry is the one
+    pushed up, so the halves are measured without it; choosing the entry after it
+    instead could leave the right half short by as much as two entries.
+    """
     sizes = [slot_size + len(k) for k, _ in entries]
-    total = sum(sizes)
-    acc = 0
-    for i, s in enumerate(sizes):
-        acc += s
-        if acc * 2 > total:
-            return max(1, min(i + 1, len(entries) - 1))
-    return max(1, len(entries) - 1)
+    half, acc = sum(sizes) / 2, 0
+    for i, size in enumerate(sizes):
+        acc += size
+        if acc > half:
+            return i
+    return len(entries) - 1
 
 
 class _Pin:
@@ -236,10 +241,13 @@ class BPlusTree:
             raise BTreeError(f"key of {len(key)} bytes exceeds MAX_KEY_SIZE ({MAX_KEY_SIZE})")
         root_id = self.root_page_id
         split = self._insert(root_id, bytes(key), rid)
-        if split is None:
-            return
+        if split is not None:
+            self._grow_root(root_id, split)
+
+    def _grow_root(self, old_root_id: int, split: tuple[bytes, int]) -> None:
+        """The root itself split: a new root above both halves adds a level."""
         sep, right_id = split
-        new_root = self._new_node(PageType.BTREE_INTERNAL, root_id)
+        new_root = self._new_node(PageType.BTREE_INTERNAL, old_root_id)
         _encode(new_root, [(sep, right_id)])
         self.bpm.unpin_page(new_root.page_id, is_dirty=True)
         self._set_root(new_root.page_id)
@@ -274,7 +282,7 @@ class BPlusTree:
             return self._split_internal(p, entries)
 
     def _split_leaf(self, p: _Pin, entries) -> tuple[bytes, int]:
-        mid = _split_index(entries, LEAF_SLOT_SIZE)
+        mid = min(_straddle_index(entries, LEAF_SLOT_SIZE) + 1, len(entries) - 1)
         right = self._new_node(PageType.BTREE_LEAF, _extra(p.page))
         _encode(right, entries[mid:])
         self.bpm.unpin_page(right.page_id, is_dirty=True)
@@ -285,8 +293,7 @@ class BPlusTree:
         return entries[mid][0], right.page_id
 
     def _split_internal(self, p: _Pin, entries) -> tuple[bytes, int]:
-        mid = min(_split_index(entries, INTERNAL_SLOT_SIZE), len(entries) - 2)
-        mid = max(mid, 1)
+        mid = max(1, min(_straddle_index(entries, INTERNAL_SLOT_SIZE), len(entries) - 2))
         sep, right_leftmost = entries[mid]
         right = self._new_node(PageType.BTREE_INTERNAL, right_leftmost)
         _encode(right, entries[mid + 1:])
@@ -313,7 +320,10 @@ class BPlusTree:
 
     def delete(self, key: bytes) -> None:
         root_id = self.root_page_id
-        self._delete(root_id, bytes(key))
+        _underflows, split = self._delete(root_id, bytes(key))
+        if split is not None:
+            self._grow_root(root_id, split)
+            return
         with self._pin(root_id) as p:
             if p.page.page_type == PageType.BTREE_LEAF or p.page.slot_count > 0:
                 return
@@ -323,8 +333,14 @@ class BPlusTree:
         self._set_root(new_root)
         logger.debug("root collapsed to page %d", new_root)
 
-    def _delete(self, page_id: int, key: bytes) -> bool:
-        """Delete below page_id; return True if that node now underflows."""
+    def _delete(self, page_id: int, key: bytes) -> tuple[bool, tuple[bytes, int] | None]:
+        """Delete below page_id. Returns (underflows, split).
+
+        A delete can split a node as well as shrink one: borrowing replaces a
+        separator in the parent, and with variable-length keys the replacement can
+        be longer than what it replaces. A parent that was nearly full then
+        overflows, and has to split exactly as it would on an insert.
+        """
         with self._pin(page_id) as p:
             page = p.page
             entries = _decode(page)
@@ -335,68 +351,88 @@ class BPlusTree:
                 del entries[i]
                 _encode(page, entries)
                 p.dirty = True
-                return _used(entries, LEAF_SLOT_SIZE) < MIN_USED
+                return _used(entries, LEAF_SLOT_SIZE) < MIN_USED, None
 
             idx = self._child_index(entries, key)
-            child_id = self._child_at(page, entries, idx)
-            if self._delete(child_id, key):
-                self._rebalance(p, entries, idx)
-            return _used(_decode(page), INTERNAL_SLOT_SIZE) < MIN_USED
+            child_underflows, child_split = self._delete(self._child_at(page, entries, idx), key)
+            if child_split is not None:
+                sep, right_id = child_split
+                entries.insert(bisect.bisect_left([k for k, _ in entries], sep), (sep, right_id))
+            elif child_underflows:
+                self._rebalance(page, entries, idx)
+            else:
+                return False, None                 # nothing changed at this level
+            p.dirty = True
+            if _encode(page, entries):
+                return _used(entries, INTERNAL_SLOT_SIZE) < MIN_USED, None
+            return False, self._split_internal(p, entries)
 
-    def _rebalance(self, parent: _Pin, entries, idx: int) -> None:
-        """Fix the underflowing child at `idx` by borrowing from or merging with a sibling."""
-        child_id = self._child_at(parent.page, entries, idx)
-        if idx < len(entries) and self._try_borrow(parent, entries, idx, child_id, right=True):
+    def _rebalance(self, parent_page, entries, idx: int) -> None:
+        """Fix the underflowing child at `idx` by borrowing from or merging with a
+        sibling. Edits the parent's `entries` in place; the caller re-encodes them."""
+        child_id = self._child_at(parent_page, entries, idx)
+        if idx < len(entries) and self._try_borrow(parent_page, entries, idx, child_id, right=True):
             return
-        if idx > 0 and self._try_borrow(parent, entries, idx, child_id, right=False):
+        if idx > 0 and self._try_borrow(parent_page, entries, idx, child_id, right=False):
             return
         if idx < len(entries):
-            self._merge(parent, entries, idx, child_id, entries[idx][1], sep_idx=idx)
+            self._merge(entries, child_id, entries[idx][1], sep_idx=idx)
         else:
-            left_id = self._child_at(parent.page, entries, idx - 1)
-            self._merge(parent, entries, idx, left_id, child_id, sep_idx=idx - 1)
+            left_id = self._child_at(parent_page, entries, idx - 1)
+            self._merge(entries, left_id, child_id, sep_idx=idx - 1)
 
-    def _try_borrow(self, parent: _Pin, entries, idx: int, child_id: int, right: bool) -> bool:
+    def _try_borrow(self, parent_page, entries, idx: int, child_id: int, right: bool) -> bool:
+        """Move entries from a sibling into the underflowing child until it is back
+        at MIN_USED.
+
+        One entry is not always enough: the delete that caused the underflow may
+        have removed a long key while the entries on offer are short. Returns False
+        when the sibling runs out of entries it can spare. Whatever moved stays
+        moved, and the caller merges instead — which still fits, because a sibling
+        that cannot spare its next entry holds less than MIN_USED plus one entry.
+        """
         sep_idx = idx if right else idx - 1
-        sib_id = entries[idx][1] if right else self._child_at(parent.page, entries, idx - 1)
+        sib_id = entries[idx][1] if right else self._child_at(parent_page, entries, idx - 1)
         with self._pin(child_id) as c, self._pin(sib_id) as s:
             is_leaf = c.page.page_type == PageType.BTREE_LEAF
             slot = LEAF_SLOT_SIZE if is_leaf else INTERNAL_SLOT_SIZE
             child_entries, sib_entries = _decode(c.page), _decode(s.page)
-            if not sib_entries:
-                return False
-            moved = sib_entries[0] if right else sib_entries[-1]
-            if _used(sib_entries, slot) - (slot + len(moved[0])) < MIN_USED:
-                return False  # sibling cannot spare it; the caller will merge instead
-
-            if is_leaf:
-                if right:
-                    child_entries.append(sib_entries.pop(0))
-                    new_sep = sib_entries[0][0]
+            child_extra, sib_extra = _extra(c.page), _extra(s.page)
+            moved = False
+            while _used(child_entries, slot) < MIN_USED and sib_entries:
+                candidate = sib_entries[0] if right else sib_entries[-1]
+                if _used(sib_entries, slot) - (slot + len(candidate[0])) < MIN_USED:
+                    break
+                if is_leaf:
+                    if right:
+                        child_entries.append(sib_entries.pop(0))
+                        new_sep = sib_entries[0][0]
+                    else:
+                        child_entries.insert(0, sib_entries.pop())
+                        new_sep = child_entries[0][0]
                 else:
-                    child_entries.insert(0, sib_entries.pop())
-                    new_sep = child_entries[0][0]
-            else:
-                sep = entries[sep_idx][0]
-                if right:
-                    child_entries.append((sep, _extra(s.page)))
-                    new_sep, new_leftmost = sib_entries.pop(0)
-                    _set_extra(s.page, new_leftmost)
-                else:
-                    child_entries.insert(0, (sep, _extra(c.page)))
-                    new_sep, new_leftmost = sib_entries.pop()
-                    _set_extra(c.page, new_leftmost)
+                    # The parent's separator comes down into the child, and the
+                    # sibling's edge key goes up to take its place.
+                    sep = entries[sep_idx][0]
+                    if right:
+                        child_entries.append((sep, sib_extra))
+                        new_sep, sib_extra = sib_entries.pop(0)
+                    else:
+                        child_entries.insert(0, (sep, child_extra))
+                        new_sep, child_extra = sib_entries.pop()
+                entries[sep_idx] = (new_sep, entries[sep_idx][1])
+                moved = True
 
-            _encode(c.page, child_entries)
-            _encode(s.page, sib_entries)
-            c.dirty = s.dirty = True
+            if moved:
+                if not (_encode(c.page, child_entries) and _encode(s.page, sib_entries)):
+                    raise BTreeError("borrow overflowed a page; MIN_USED is miscalibrated")
+                if not is_leaf:
+                    _set_extra(c.page, child_extra)
+                    _set_extra(s.page, sib_extra)
+                c.dirty = s.dirty = True
+            return _used(child_entries, slot) >= MIN_USED
 
-        entries[sep_idx] = (new_sep, entries[sep_idx][1])
-        _encode(parent.page, entries)
-        parent.dirty = True
-        return True
-
-    def _merge(self, parent: _Pin, entries, idx: int, left_id: int, right_id: int, sep_idx: int) -> None:
+    def _merge(self, entries, left_id: int, right_id: int, sep_idx: int) -> None:
         """Fold the right node into the left one and drop the separator from the parent."""
         with self._pin(left_id) as l, self._pin(right_id) as r:
             is_leaf = l.page.page_type == PageType.BTREE_LEAF
@@ -408,11 +444,11 @@ class BPlusTree:
                 # The separator is a router with no home in either child; pulling it
                 # down is what gives the right node's leftmost child a key.
                 merged = left_entries + [(entries[sep_idx][0], _extra(r.page))] + right_entries
-            assert _encode(l.page, merged), "merge overflowed a page; MIN_USED is miscalibrated"
+            # Not an assert: under `python -O` the call inside it would vanish too.
+            if not _encode(l.page, merged):
+                raise BTreeError("merge overflowed a page; MIN_USED is miscalibrated")
             r.page.page_type = PageType.FREE  # ponytail: no free-page list; the page leaks
             l.dirty = r.dirty = True
 
         del entries[sep_idx]
-        _encode(parent.page, entries)
-        parent.dirty = True
         logger.debug("merged page %d into %d", right_id, left_id)

@@ -200,3 +200,17 @@ def test_malformed_sql_raises_a_readable_parse_error(sql, message):
 def test_parse_errors_carry_a_position():
     with pytest.raises(ParseError, match="position"):
         parse("SELECT * FROM t WHERE a = ")
+
+
+def test_arithmetic_precedence_and_unary_minus():
+    stmt = parse("SELECT a + b * c - -d FROM t WHERE x = -5")
+    expr = stmt.items[0].expr
+    assert expr.op == "-" and expr.left.op == "+" and expr.left.right.op == "*"
+    assert expr.right == UnaryExpr("-", ColumnRef("d"))
+    assert stmt.where == BinaryExpr("=", ColumnRef("x"), Literal(-5)), \
+        "a negated numeric literal should fold into one literal"
+
+
+def test_star_means_every_column_and_also_multiply():
+    assert isinstance(parse("SELECT * FROM t").items[0].expr, Star)
+    assert parse("SELECT a * 2 FROM t").items[0].expr == BinaryExpr("*", ColumnRef("a"), Literal(2))

@@ -79,6 +79,22 @@ both fit.
 splits *push* it up and remove it from the children (it is only a router). Mixing these up
 is the single most common B+Tree bug, so both paths say so in a comment.
 
+**Variable-length keys break two textbook assumptions.** Both surfaced in a second review
+(§16), one from a directed construction and one from fuzzing with an invariant check after
+every operation:
+
+- *A delete can split a node.* Borrowing replaces a separator in the parent, and the new one
+  can be up to 248 bytes longer than the old. A nearly full parent then overflows, so the
+  delete path propagates splits upward exactly as insert does, up to growing a new root.
+- *One borrowed entry may not be enough.* An underflow caused by deleting a 256-byte key is
+  not cured by borrowing a 10-byte one, so a borrow keeps moving entries until the node is
+  back at `MIN_USED`, and falls back to a merge if the sibling runs dry. The merge still
+  fits: a sibling that cannot spare its next entry holds less than `MIN_USED + E`.
+
+Splits cut at the entry that *straddles* the byte midpoint. On an internal split that entry
+is the one pushed up, so each half is within one entry of half the bytes; cutting one entry
+further right could leave the right half short by two.
+
 ---
 
 ## 5. Whole-node decode/encode on every mutation
@@ -110,10 +126,16 @@ would have to reason about whether that inverse is still valid.
 before and after images costs one comparison pass and shrinks a heap insert's record to
 tens of bytes, with an identical record format.
 
-**How it is captured.** The buffer pool snapshots a page when its pin count goes 0 → 1 and
-diffs it on the unpin that drops it back to 0. This is why `heap_file.py` and
-`bplus_tree.py` contain nothing about the WAL — the logging lives entirely at the pin
-boundary they already go through.
+**How it is captured.** When a thread in a write transaction first pins a page, the buffer
+pool snapshots it; that thread's matching last unpin diffs against the snapshot and appends
+one `UPDATE`. This is why `heap_file.py` and `bplus_tree.py` contain nothing about the WAL —
+the logging lives entirely at the pin boundary they already go through.
+
+The window belongs to the *thread*, not the frame. The first version kept one snapshot per
+frame and logged at whichever unpin dropped the pin count to zero. When an unlocked reader
+on another thread happened to hold the same page, that last unpin was the reader's —
+outside any transaction — and the writer's change was never logged. Each `UPDATE` is also
+kept on its transaction, so an abort walks that list rather than rereading the log file.
 
 ---
 
@@ -125,8 +147,21 @@ boundary they already go through.
 table. Because records are only ever written in whole batches, `flushed_upto` always sits
 on a record boundary, so the comparison is exact.
 
-LSN 0 is reserved for "never logged", so the file opens with an 8-byte magic and the first
-real record lands at offset 8.
+LSN 0 is reserved for "never logged", so the file opens with a 16-byte header — magic and a
+base LSN — and the first real record lands at offset 16.
+
+**Truncation on clean shutdown.** Once `close()` has flushed every page and `fsync`ed the
+data file, with no transaction open, the log describes nothing the data file lacks, so it is
+replaced by an empty one. The new log's base LSN is where the old one ended. LSNs must keep
+climbing: flushed pages still carry the old values in `page_lsn`, and redo skips any record
+whose LSN does not exceed them. A test crashes a store right after a truncation to prove it.
+The new log is written to a side file and renamed over the old, so a crash mid-truncation
+leaves one complete log or the other.
+
+**A CRC per record.** Each record carries a CRC32 of its bytes, and on open the log is cut at
+its last intact record. Without the cut, one torn tail hid every record appended after it
+from all future recoveries. Without the CRC, a half-written `UPDATE` whose length field
+survived would unpack into a plausible zero image that redo would apply.
 
 ---
 
@@ -162,7 +197,24 @@ test run that hangs forever with no error, which is miserable to debug.
 
 **Cost.** Page-level granularity means two transactions touching different rows of the same
 page still conflict. Record-level locking would fix that and would need the same care about
-undo that page-level locking currently provides for free.
+undo that page-level locking currently provides for free. And since every write passes
+through the index root, write transactions in practice run one at a time — the honest price
+of locking a tree's pages rather than using latches plus key-range locks.
+
+**Reads outside a transaction** run as a short-lived reader that holds shared locks for the
+call — for a scan, until the scan finishes, so it sees one consistent state — and is never
+logged. Originally they took no locks at all, which was worse than dirty reads: with no
+latches, a thread could decode a B+Tree node that another thread's write had half
+re-encoded. The price is that such a read waits behind any open write transaction on its
+pages, including one opened on the same thread, and that writing keys mid-scan needs a
+transaction shared by the scan and the writes. Measured back to back against the lock-free
+version, point reads cost up to about a fifth more. Scans cost nothing measurable, because
+re-requesting a lock the reader already holds skips the lock table's mutex.
+
+**A failed write aborts its transaction.** A multi-row `INSERT` that hits a duplicate key on
+its second row has already changed pages for the first. Nothing smaller than the transaction
+can undo just those, so the transaction is aborted, as Postgres does, rather than left open
+to commit half a statement.
 
 ---
 
@@ -263,6 +315,39 @@ owns its transaction — worth doing when result sizes justify it.
 
 ---
 
+## 16. What a second review found
+
+A review pass that set out to break each layer, rather than rerun tests that already
+passed, found the defects below. Most were reproduced with a failing script before they
+were fixed; the rest were found by reading the code, and the last column says which. Each
+now has a regression test.
+
+| Defect | Consequence | How it was found |
+|---|---|---|
+| A torn log tail was left in place | Records appended after it were invisible to recovery, so later commits were lost on the next crash | Garbage appended to a log, then a commit, then a kill |
+| Log records had no checksum | A half-written record could replay as a zero image | Reading the code |
+| Page logging keyed to the frame, not the thread | A concurrent reader's unpin swallowed a writer's `UPDATE` | Two threads pinning one page |
+| A change under a nested pin was not logged | The outer unpin said "clean" and nothing was recorded | Pinning one page twice |
+| `flush_all` wrote pinned pages | A change not yet logged could reach disk | Flushing between modify and unpin |
+| Heap file trusted a cached tail page id | After an aborted append, new rows went to an unlinked page and `SELECT *` never saw them | Aborting a transaction that grew a table |
+| Catalog not reloaded after an explicit abort | A rolled-back `CREATE TABLE` stayed usable | `CREATE` inside a transaction that raises |
+| `abort()` accepted a committed transaction | It rolled back committed data | Calling it after `commit()` |
+| A finished transaction could still read | It took locks nothing would release, blocking every later writer | Reading with a committed transaction |
+| Reads outside a transaction took no locks | Dirty reads, and no protection from half-rewritten nodes | Reading the code |
+| A failed statement left its partial writes | A later commit persisted half a statement | A duplicate key on the second row of an `INSERT` |
+| A crash while creating a file | The file could never be opened again | A failure inside bootstrap |
+| A torn file extension | The file could never be opened again | Half a page appended to the file |
+| A borrow lengthened a separator in a full parent | The parent was silently not rewritten; live keys became unreachable | A 27,712-key directed construction |
+| A borrow moved only one entry | Leaves stayed below minimum occupancy | Fuzzing with a check after every operation |
+| `assert _encode(...)` in merge | Under `python -O` the merge would never be written | Reading the code |
+| The planner seeked with mixed-type literals | `id > 1 AND id > 'x'` crashed, and `id < '3'` could skip rows a sequential scan returns | Running the first; reading the code for the second |
+| A failed fetch leaked a buffer frame | The pool shrank with every bad read until nothing could be pinned | Fetching a missing page repeatedly |
+| A failed open leaked the WAL handle | The files could not be deleted on Windows | Opening a KV file as a SQL database |
+| Rollback reread the whole log; the log never shrank | Aborts and opens got slower forever | Reading the code |
+| No negative literals or arithmetic | `VALUES (-5)` and `SET n = n + 1` were parse errors | Trying them |
+
+---
+
 ## Deliberate limitations
 
 | Limitation | Why it is acceptable now | What lifting it needs |
@@ -271,7 +356,8 @@ owns its transaction — worth doing when result sizes justify it.
 | Page-level locks | Makes physical undo sound; correct if coarse | Record-level locks *plus* logical undo for page-reorganising operations |
 | Nested-loop join only | Correct for any input size | Hash join for equijoins; row-count estimates to choose |
 | No free-page list | Merges and `DROP` are rare in tested workloads | A free-list page chain, or a bitmap page per extent |
-| No checkpointing | Recovery scans the whole log | `CHECKPOINT` records already exist in the log format; Analysis already merges them |
+| No fuzzy checkpoints | A clean shutdown truncates the log; only a crash leaves any to replay | `CHECKPOINT` records already exist in the log format; Analysis already merges them |
+| Torn data pages detected, not repaired | A killed process cannot tear a page; only a power cut can | Log a full page image on each page's first change after a checkpoint, as Postgres does |
 | Log held in memory during recovery | Logs are small at this scale | Positioned reads keyed by LSN instead of a dict |
 | Append-only heap page selection | Space from deletes is not reused | A free-space map per heap file |
 

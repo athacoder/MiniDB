@@ -40,7 +40,7 @@ _MASTER = re.compile(
   | (?P<NUMBER>\d+\.\d+|\d+)
   | (?P<STRING>'(?:[^']|'')*')
   | (?P<IDENT>[A-Za-z_][A-Za-z_0-9]*)
-  | (?P<OPERATOR><>|!=|<=|>=|=|<|>)
+  | (?P<OPERATOR><>|!=|<=|>=|=|<|>|[-+/%])
   | (?P<PUNCT>[(),;.*])
     """,
     re.VERBOSE,

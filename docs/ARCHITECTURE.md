@@ -110,6 +110,7 @@ This is what keeps `HeapFile` schema-agnostic: it stores and returns opaque byte
 
 ```
 uint32 length        total bytes, so a forward scan can step record to record
+uint32 crc           CRC32 of every byte after this field
 uint8  type          BEGIN COMMIT ABORT UPDATE CLR CHECKPOINT END
 uint32 txn_id
 uint64 prev_lsn      previous record of this transaction; 0 ends the chain
@@ -117,12 +118,12 @@ uint64 prev_lsn      previous record of this transaction; 0 ends the chain
 ```
 
 `UPDATE` carries `page_id`, `offset`, and the before and after images of the changed byte
-span. `CLR` carries the image to restore plus `undo_next_lsn`. An **LSN is the byte offset
-of its record in the log file**, which turns "is this record durable?" into a comparison
-rather than a lookup.
+span. `CLR` carries the image to restore plus `undo_next_lsn`.
 
-The log file opens with an 8-byte magic so the first real record lands at offset 8 and LSN
-0 stays reserved for "no LSN yet".
+The file starts with a 16-byte header: the magic `MDBWAL02` and a `uint64` base LSN. A
+record's **LSN is the base plus its byte offset in the file**, which turns "is this record
+durable?" into a comparison rather than a lookup. The base is 0 for a new log and moves
+only when a clean shutdown truncates the log, so LSNs never go backwards.
 
 ### File header — page 0
 
@@ -144,8 +145,8 @@ location is hardcoded rather than looked up. Everything else is reachable from h
    builds `ProjectOp(FilterOp(IndexScanOp(users, id=2)))`.
 3. `executor` pulls one row at a time. `IndexScanOp` asks the B+Tree for the RID, the heap
    file for the bytes, and `decode_row` for the values.
-4. Every page fetch goes through the buffer pool, which takes a shared page lock if a
-   transaction is active.
+4. Every page fetch goes through the buffer pool, which takes a shared page lock — as the
+   caller's transaction, or as a short-lived reader released when the statement ends.
 
 ### `INSERT INTO users VALUES (3, 'alan')`
 
@@ -153,15 +154,17 @@ location is hardcoded rather than looked up. Everything else is reachable from h
 2. `Database.execute` opens a transaction, so the buffer pool now snapshots each page it
    pins and takes exclusive page locks.
 3. The heap file writes the record; the B+Tree inserts `key → RID`.
-4. Each unpin that drops a page's pin count to zero diffs the page against its snapshot and
-   appends one `UPDATE` record covering the changed span.
+4. The unpin that ends this thread's hold on a page diffs it against the snapshot and
+   appends one `UPDATE` record covering the changed span. The record is also kept on the
+   transaction, so an abort can undo it without rereading the log.
 5. Commit appends a `COMMIT` record and `fsync`s the log up through it. Only then does the
    call return.
 6. The dirty pages may still be in memory — that is fine. Redo will replay them.
 
 ### Opening a file after a crash
 
-1. If the log holds anything past its magic, run recovery before anything else.
+1. Cut the log at its last record whose CRC still matches, and drop any partial page at the
+   end of the data file. If a record remains, run recovery before anything else.
 2. **Analysis** scans the log forward, rebuilding which transactions were live and which
    pages were dirty.
 3. **Redo** replays every logged change from the earliest dirty-page `recLSN`, *including
@@ -169,16 +172,24 @@ location is hardcoded rather than looked up. Everything else is reachable from h
    page's own `page_lsn` already covers it.
 4. **Undo** walks each loser's `prev_lsn` chain backwards, writing a CLR for every action it
    reverses. CLRs are never undone; they point past what they already reversed.
-5. Flush, `fsync`, then read the header and attach to the catalog.
+5. Flush, `fsync`, then read the header and attach to the catalog. A header page still blank
+   means the crash interrupted the file's creation, so it is created again.
+
+A clean `close()` flushes every page, `fsync`s the data file, and truncates the log; the next
+open then has nothing to recover.
 
 ## The two hooks in the buffer pool
 
 Everything above the buffer pool is oblivious to logging and locking, because both were
 added as hooks inside it rather than as parameters threaded through every caller:
 
-- **Logging.** The pool snapshots a page when its pin count goes 0 → 1 and diffs it on the
-  unpin that drops it back to 0. One `UPDATE` record per modification, and neither
-  `heap_file.py` nor `bplus_tree.py` contains a single line about the WAL.
+- **Logging.** When a thread in a write transaction first pins a page, the pool snapshots
+  it; that thread's last unpin diffs against the snapshot. One `UPDATE` record per
+  modification, and neither `heap_file.py` nor `bplus_tree.py` contains a single line about
+  the WAL. The window belongs to the thread rather than the frame, so another thread holding
+  the same page cannot close it, and changing a page from a read scope raises instead of
+  going unlogged.
 - **Locking.** `fetch_page` takes a page lock before it takes the pool's own mutex, in the
   mode the current thread's transaction is running in — exclusive for writes, shared for
-  reads, none at all outside a transaction.
+  reads. A read with no transaction of its own runs as a short-lived reader, so it is
+  locked too.

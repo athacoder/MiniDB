@@ -30,16 +30,16 @@ SQL text  →  Lexer  →  Parser  →  Planner  →  Executor
 | ✅ | **Slotted pages / heap file** | Variable-length records, tombstone deletes, stable RIDs |
 | ✅ | **B+Tree index** | Variable-length byte keys, split/merge/redistribute, leaf chaining for range scans |
 | ✅ | **Embedded KV store** | `get` / `put` / `delete` / ordered `scan` |
-| ✅ | **Write-ahead log** | Physical logging of changed byte spans, LSN = log byte offset, force-at-commit |
+| ✅ | **Write-ahead log** | Physical logging of changed byte spans, per-record CRC, force-at-commit, truncated on clean shutdown |
 | ✅ | **Crash recovery** | ARIES-lite: Analysis → Redo → Undo, with CLRs so recovery is itself recoverable |
 | ✅ | **Transactions** | Strict 2PL, page-level locks, wait-for-graph deadlock detection |
 | ✅ | **Catalog** | System table of schemas, null-bitmap record format, bootstrapped from page 0 |
-| ✅ | **SQL** | `CREATE` / `DROP` / `SELECT` / `INSERT` / `UPDATE` / `DELETE`, `WHERE`, `JOIN`, `ORDER BY`, `LIMIT` |
+| ✅ | **SQL** | `CREATE` / `DROP` / `SELECT` / `INSERT` / `UPDATE` / `DELETE`, `WHERE`, `JOIN`, `ORDER BY`, `LIMIT`, arithmetic |
 | ✅ | **Planner** | Rule-based: index scan when the key column is constrained, else sequential |
 | ✅ | **Executor** | Volcano/iterator model — `open()` / `next()` / `close()` per operator |
 | ✅ | **CLI** | REPL with `.tables`, `.schema`, `.stats`, and `EXPLAIN` |
 
-**149 tests**, including `hypothesis` property tests for B+Tree invariants and a crash
+**206 tests**, including `hypothesis` property tests for B+Tree invariants and a crash
 harness that kills a real OS process mid-workload.
 
 ## Quick start
@@ -77,6 +77,13 @@ with db.transaction() as txn:
     db.execute("DELETE FROM employees WHERE id = 2", txn=txn)
 # commits on exit; any exception rolls the whole thing back
 ```
+
+A statement that fails inside a transaction aborts the whole transaction, as Postgres
+does, so a half-applied statement can never be committed. A read made without a
+transaction takes shared locks for just that call — for a scan, until it finishes — so it
+never sees uncommitted data, and it waits for any open write transaction on the pages it
+needs. Pass `txn=` to read your own uncommitted writes, or to write keys you are still
+scanning.
 
 ### Key-value store
 
@@ -148,12 +155,12 @@ point:
 |---|---:|---|
 | Random reads, 8 frames | 66% hit rate | The pool is too small to hold the working set |
 | Random reads, 512 frames | 99.8% hit rate | The working set now fits |
-| Durable INSERT, one txn per row | 268 rows/sec | Every commit pays an `fsync` |
-| Durable INSERT, one txn total | 642 rows/sec | One `fsync` amortised over all of them |
-| `WHERE id = ?` (index scan) | 2,602 queries/sec | O(log n) through the B+Tree |
-| `WHERE name = ?` (sequential scan) | 30 queries/sec | O(n) through every heap page |
+| Durable INSERT, one txn per row | 279 rows/sec | Every commit pays an `fsync` |
+| Durable INSERT, one txn total | 961 rows/sec | One `fsync` amortised over all of them |
+| `WHERE id = ?` (index scan) | 2,335 queries/sec | O(log n) through the B+Tree |
+| `WHERE name = ?` (sequential scan) | 28 queries/sec | O(n) through every heap page |
 
-That last pair is the whole argument for indexes, measured rather than asserted: **87×**
+That last pair is the whole argument for indexes, measured rather than asserted: **83×**
 on 4,000 rows, and the gap widens with table size.
 
 ## Testing
@@ -165,10 +172,12 @@ pytest tests/test_recovery.py       # simulated crashes
 pytest tests/test_crash_injection.py  # real SIGKILL against a real process
 ```
 
-The B+Tree is property-tested rather than example-tested: for any random sequence of
-inserts and deletes, the tree must still return exactly the live keys in sorted order,
-keep every leaf at the same depth, respect each subtree's key bounds, chain its leaves in
-order, and hold every non-root node above minimum occupancy.
+The B+Tree is property-tested rather than example-tested: after every operation in a
+random sequence of inserts and deletes, the tree must return exactly the live keys in
+sorted order, keep every leaf at the same depth, respect each subtree's key bounds, chain
+its leaves in order, and hold every non-root node above minimum occupancy. The same
+properties run again with shrunken pages and mixed 2–256-byte keys, which grows trees
+several levels deep from a few hundred operations.
 
 Concurrency is tested by named anomaly, not just "the final state looks right" — there is
 a specific test for the dirty-read interleaving, one for the lost-update interleaving, and
@@ -181,12 +190,17 @@ These are deliberate stopping points, not oversights:
 - **One index per table** — the primary key. No secondary indexes, so a `WHERE` on any
   other column is a sequential scan.
 - **Page-level locking.** Correct, and it is what makes physical undo sound, but two
-  transactions touching different rows of the same page still conflict.
+  transactions touching different rows of the same page still conflict — and every write
+  locks the index root, so write transactions effectively run one at a time.
 - **Nested-loop join only.** No hash or merge join, and no cost-based planning — the
   planner's rules are fixed if/else.
 - **No aggregates** (`COUNT`, `SUM`, `GROUP BY`), no subqueries, no `ALTER TABLE`.
 - **No free-page list.** Pages orphaned by a merge or a `DROP TABLE` are not reused.
-- **No checkpointing**, so recovery scans the log from the beginning.
+- **No fuzzy checkpoints.** A clean shutdown truncates the log, but after a crash recovery
+  replays everything written since the last clean shutdown.
+- **Torn data pages are detected, not repaired.** A page checksum catches a half-written
+  page, but the log records changed byte ranges rather than full page images, so it cannot
+  rebuild one. A killed process never tears a page; a power cut can.
 - **Results are materialised**, not streamed, so a result set never outlives its
   transaction.
 

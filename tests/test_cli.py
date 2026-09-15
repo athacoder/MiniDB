@@ -89,3 +89,40 @@ def test_command_mode_runs_one_statement(tmp_path, capsys):
 def test_command_mode_reports_failure_with_a_nonzero_exit(tmp_path, capsys):
     assert main([str(tmp_path / "bad.db"), "-c", "SELECT * FROM missing"]) == 1
     assert "no such table" in capsys.readouterr().err
+
+
+def test_several_statements_on_a_line_and_semicolons_inside_strings(db):
+    output = drive(
+        db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a;b');\n"
+        "SELECT v FROM t;\n",
+    )
+    assert "created table t" in output
+    assert "| a;b |" in output
+
+
+def test_explain_may_span_lines_and_input_may_end_without_a_semicolon(db):
+    output = drive(
+        db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);\n"
+        "EXPLAIN\nSELECT * FROM t WHERE id = 1;\n"
+        "SELECT * FROM t -- no semicolon before end of input\n",
+    )
+    assert "IndexScanOp on t (id = 1)" in output
+    assert "0 rows" in output
+
+
+def test_a_failing_dot_command_does_not_end_the_session(db):
+    output = drive(db, ".schema nope\nCREATE TABLE ok (id INTEGER PRIMARY KEY);\n")
+    assert "error: no such table: nope" in output
+    assert "created table ok" in output
+
+
+def test_opening_the_wrong_kind_of_file_is_a_clean_error(tmp_path, capsys):
+    from minidb import MiniDBKV
+
+    path = str(tmp_path / "kv.db")
+    with MiniDBKV(path) as kv:
+        kv.put(b"a", b"b")
+    assert main([path, "-c", "SELECT 1"]) == 1
+    assert "not a SQL database" in capsys.readouterr().err

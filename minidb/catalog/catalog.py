@@ -19,8 +19,9 @@ import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
 
+from ..config import MAX_RECORD_SIZE
 from ..errors import ExecutionError, PlanError
-from ..index.bplus_tree import BPlusTree, encode_int_key
+from ..index.bplus_tree import MAX_KEY_SIZE, BPlusTree, encode_int_key
 from ..storage.heap_file import HeapFile
 from ..types import RID
 
@@ -87,7 +88,10 @@ def coerce(dtype: DataType, value):
         if dtype is DataType.INTEGER:
             if isinstance(value, bool) or not isinstance(value, (int, float, str)):
                 raise TypeError
-            return int(value)
+            number = int(value)
+            if not -(1 << 63) <= number < (1 << 63):
+                raise ExecutionError(f"{value!r} is out of range for an INTEGER column")
+            return number
         if dtype is DataType.FLOAT:
             return float(value)
         if dtype is DataType.BOOLEAN:
@@ -95,7 +99,7 @@ def coerce(dtype: DataType, value):
                 return value.lower() in ("true", "t", "1")
             return bool(value)
         return str(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ExecutionError(f"cannot store {value!r} in a {dtype.name} column") from None
 
 
@@ -163,7 +167,10 @@ def encode_key(dtype: DataType, value) -> bytes:
         (bits,) = struct.unpack("<Q", struct.pack("<d", value))
         bits ^= 0x8000000000000000 if not (bits >> 63) else 0xFFFFFFFFFFFFFFFF
         return bits.to_bytes(8, "big")
-    return value.encode()
+    key = value.encode()
+    if len(key) > MAX_KEY_SIZE:
+        raise ExecutionError(f"a key of {len(key)} bytes exceeds the {MAX_KEY_SIZE}-byte limit")
+    return key
 
 
 # ------------------------------------------------------------ serialisation
@@ -222,8 +229,16 @@ class Table:
         column = self.schema.key_column
         return encode_key(self.schema.columns[column].type, values[column])
 
-    def insert(self, values: list) -> RID:
+    def _row_bytes(self, values: list) -> bytes:
         data = encode_row(self.schema, values)
+        if len(data) > MAX_RECORD_SIZE:
+            raise ExecutionError(
+                f"a row of {len(data)} bytes exceeds the {MAX_RECORD_SIZE}-byte limit"
+            )
+        return data
+
+    def insert(self, values: list) -> RID:
+        data = self._row_bytes(values)
         key = self.key_of(values)
         if self.index.search(key) is not None:
             raise ExecutionError(
@@ -242,7 +257,7 @@ class Table:
         old_key, new_key = self.key_of(old_values), self.key_of(new_values)
         if new_key != old_key and self.index.search(new_key) is not None:
             raise ExecutionError(f"duplicate key in table {self.name!r}")
-        new_rid = self.heap.insert_record(encode_row(self.schema, new_values))
+        new_rid = self.heap.insert_record(self._row_bytes(new_values))
         if new_key == old_key:
             self.index.update(old_key, new_rid)
         else:
@@ -314,17 +329,14 @@ class Catalog:
             raise PlanError(f"table {name!r} already exists")
         if not columns:
             raise PlanError(f"table {name!r} needs at least one column")
-        heap = HeapFile(self.bpm)
-        index = BPlusTree(self.bpm)
-        schema = TableSchema(
-            name=name,
-            columns=columns,
-            heap_page_id=heap.first_page_id,
-            index_meta_page_id=index.meta_page_id,
-            key_column=key_column,
-        )
         # The key column is the table's identity; it can never be missing.
         columns[key_column].nullable = False
+        schema = TableSchema(name=name, columns=columns, key_column=key_column)
+        if len(pack_schema(schema)) > MAX_RECORD_SIZE:
+            raise PlanError(f"the definition of table {name!r} is too large to store")
+        heap = HeapFile(self.bpm)
+        index = BPlusTree(self.bpm)
+        schema.heap_page_id, schema.index_meta_page_id = heap.first_page_id, index.meta_page_id
         rid = self.heap.insert_record(pack_schema(schema))
         table = Table(schema=schema, heap=heap, index=index)
         self._rids[name.lower()] = rid

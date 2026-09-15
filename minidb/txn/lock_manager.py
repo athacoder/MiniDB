@@ -70,22 +70,33 @@ class LockManager:
 
     def acquire(self, txn, resource, mode: LockMode = LockMode.EXCLUSIVE) -> None:
         txn_id = txn.txn_id
+        # Already held strongly enough, as it is for every page a scan or a tree
+        # descent revisits. Safe without the mutex: while this txn is a holder no
+        # other txn can make the lock exclusive, and only this txn upgrades it.
+        entry = self._table.get(resource)
+        if entry is not None and txn_id in entry.holders and (
+            mode is LockMode.SHARED or entry.mode is LockMode.EXCLUSIVE
+        ):
+            return
         with self._cv:
             deadline = time.monotonic() + self.timeout
             while not self._can_grant(resource, txn_id, mode):
-                self._waits_for[txn_id] = self._blockers(resource, txn_id)
+                blockers = self._blockers(resource, txn_id)
+                self._waits_for[txn_id] = blockers
                 if self._has_cycle(txn_id):
                     self._waits_for.pop(txn_id, None)
                     logger.debug("deadlock: aborting txn %d", txn_id)
                     raise DeadlockError(
                         f"txn {txn_id} would deadlock waiting on {resource!r}"
                     )
+                logger.debug("txn %d waiting for %r held by %s", txn_id, resource, sorted(blockers))
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not self._cv.wait(remaining):
                     if not self._can_grant(resource, txn_id, mode):
                         self._waits_for.pop(txn_id, None)
                         raise LockTimeoutError(
-                            f"txn {txn_id} timed out waiting for {resource!r}"
+                            f"txn {txn_id} timed out waiting for {resource!r}, "
+                            f"held by txn {', '.join(map(str, sorted(blockers)))}"
                         )
             self._waits_for.pop(txn_id, None)
 
@@ -102,6 +113,8 @@ class LockManager:
     def release_all(self, txn) -> None:
         """Strict 2PL: every lock goes at once, at commit or abort."""
         with self._cv:
+            if txn.locks:
+                logger.debug("txn %d released %d locks", txn.txn_id, len(txn.locks))
             for resource in txn.locks:
                 entry = self._table.get(resource)
                 if entry is None:

@@ -10,12 +10,15 @@
     create       := CREATE TABLE table (column_defs)
     drop         := DROP TABLE table
 
-    expr         := or_expr
-    or_expr      := and_expr (OR and_expr)*
-    and_expr     := not_expr (AND not_expr)*
-    not_expr     := NOT not_expr | comparison
-    comparison   := primary ((= <> != < <= > >=) primary | IS (NOT)? NULL)?
-    primary      := literal | column_ref | ( or_expr )
+    expr           := or_expr
+    or_expr        := and_expr (OR and_expr)*
+    and_expr       := not_expr (AND not_expr)*
+    not_expr       := NOT not_expr | comparison
+    comparison     := additive ((= <> != < <= > >=) additive | IS (NOT)? NULL)?
+    additive       := multiplicative ((+ | -) multiplicative)*
+    multiplicative := unary ((* | / | %) unary)*
+    unary          := (- | +) unary | primary
+    primary        := literal | column_ref | ( or_expr )
 """
 from ..errors import ParseError
 from .ast import (
@@ -313,15 +316,45 @@ class Parser:
         return self._comparison()
 
     def _comparison(self):
-        left = self._primary()
+        left = self._additive()
         if self._check(TokenType.OPERATOR) and self.current.value in COMPARISONS:
             op = self._advance().value
-            return BinaryExpr("<>" if op == "!=" else op, left, self._primary())
+            return BinaryExpr("<>" if op == "!=" else op, left, self._additive())
         if self._match(TokenType.KEYWORD, "IS"):
             negated = self._match(TokenType.KEYWORD, "NOT")
             self._expect(TokenType.KEYWORD, "NULL")
             return IsNullExpr(left, negated)
         return left
+
+    def _additive(self):
+        node = self._multiplicative()
+        while self._check(TokenType.OPERATOR) and self.current.value in ("+", "-"):
+            op = self._advance().value
+            node = BinaryExpr(op, node, self._multiplicative())
+        return node
+
+    def _multiplicative(self):
+        node = self._unary()
+        # "*" is lexed as punctuation because it also means "every column".
+        while self._check(TokenType.PUNCT, "*") or (
+            self._check(TokenType.OPERATOR) and self.current.value in ("/", "%")
+        ):
+            op = self._advance().value
+            node = BinaryExpr(op, node, self._unary())
+        return node
+
+    def _unary(self):
+        if self._match(TokenType.OPERATOR, "+"):
+            return self._unary()
+        if self._match(TokenType.OPERATOR, "-"):
+            operand = self._unary()
+            value = operand.value if isinstance(operand, Literal) else None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                # Fold it: `id > -5` then still compares a column with a literal,
+                # which is what lets the planner use the index.
+                return Literal(-value)
+            return UnaryExpr("-", operand)
+        return self._primary()
 
     def _primary(self):
         token = self.current

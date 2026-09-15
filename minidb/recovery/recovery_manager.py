@@ -58,7 +58,12 @@ class RecoveryManager:
             self.log.flush()
         finally:
             self.bpm.current_txn = prior_txn
-        summary = {"losers": sorted(att), "redone": redone, "undone": undone}
+        summary = {
+            "losers": sorted(att),
+            "redone": redone,
+            "undone": undone,
+            "max_txn_id": max((r.txn_id for r in records.values()), default=0),
+        }
         logger.debug("recovery complete: %s", summary)
         return summary
 
@@ -158,33 +163,28 @@ class RecoveryManager:
     # ------------------------------------------------------- online rollback
 
     def rollback(self, txn) -> None:
-        """Undo one live transaction — the same walk as the undo pass, one txn wide."""
+        """Undo one live transaction, newest change first, with a CLR for each.
+
+        The transaction carries its own UPDATE records, so this never rereads the
+        log: an abort costs what the transaction did, not how long the log has
+        grown. Each record is dropped only once undone, so an abort that fails
+        partway can simply be retried.
+        """
         prior_txn, self.bpm.current_txn = self.bpm.current_txn, None
         try:
-            by_lsn = {rec.lsn: rec for rec in self.log.read_records()}
-            lsn = txn.last_lsn
-            while lsn:
-                rec = by_lsn.get(lsn)
-                if rec is None:
-                    break
-                if rec.type is LogRecordType.UPDATE:
-                    clr = LogRecord(
-                        type=LogRecordType.CLR,
-                        txn_id=txn.txn_id,
-                        prev_lsn=txn.last_lsn,
-                        page_id=rec.page_id,
-                        offset=rec.offset,
-                        before=rec.before,
-                        undo_next_lsn=rec.prev_lsn,
-                    )
-                    clr_lsn = self.log.append(clr)
-                    by_lsn[clr_lsn] = clr
-                    txn.last_lsn = clr_lsn
-                    self._apply(rec.page_id, rec.offset, rec.before, clr_lsn)
-                    lsn = rec.prev_lsn
-                elif rec.type is LogRecordType.CLR:
-                    lsn = rec.undo_next_lsn
-                else:
-                    lsn = rec.prev_lsn
+            while txn.undo_records:
+                rec = txn.undo_records[-1]
+                clr_lsn = self.log.append(LogRecord(
+                    type=LogRecordType.CLR,
+                    txn_id=txn.txn_id,
+                    prev_lsn=txn.last_lsn,
+                    page_id=rec.page_id,
+                    offset=rec.offset,
+                    before=rec.before,
+                    undo_next_lsn=rec.prev_lsn,
+                ))
+                txn.last_lsn = clr_lsn
+                self._apply(rec.page_id, rec.offset, rec.before, clr_lsn)
+                txn.undo_records.pop()
         finally:
             self.bpm.current_txn = prior_txn

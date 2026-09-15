@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass, field
 from enum import IntEnum
 
-from ..errors import TransactionAbortedError
+from ..errors import TransactionAbortedError, TransactionError
 from ..wal.log_record import LogRecord, LogRecordType
 
 logger = logging.getLogger("minidb.txn")
@@ -21,8 +21,9 @@ class TransactionState(IntEnum):
 class Transaction:
     txn_id: int
     state: TransactionState = TransactionState.ACTIVE
-    last_lsn: int = 0                             # tail of this txn's prevLSN chain
-    locks: set = field(default_factory=set)       # resources held, released at commit/abort
+    last_lsn: int = 0                                  # tail of this txn's prevLSN chain
+    locks: set = field(default_factory=set)            # resources held, released at commit/abort
+    undo_records: list = field(default_factory=list)   # its UPDATEs, oldest first, for rollback
 
     def ensure_active(self) -> None:
         if self.state is not TransactionState.ACTIVE:
@@ -50,6 +51,20 @@ class TransactionManager:
         with self._lock:
             return dict(self._active)
 
+    def advance_past(self, txn_id: int) -> None:
+        """Never hand out an id the log already holds a transaction under."""
+        with self._lock:
+            self._next_id = itertools.count(max(txn_id + 1, next(self._next_id)))
+
+    def reader(self) -> Transaction:
+        """A lock-holding identity for a read made outside any transaction.
+
+        Never logged and never registered: a read changes nothing, so there is
+        nothing to redo or undo. The caller releases its locks when done.
+        """
+        with self._lock:
+            return Transaction(txn_id=next(self._next_id))
+
     def begin(self) -> Transaction:
         with self._lock:
             txn = Transaction(txn_id=next(self._next_id))
@@ -74,12 +89,17 @@ class TransactionManager:
             LogRecord(type=LogRecordType.END, txn_id=txn.txn_id, prev_lsn=commit_lsn)
         )
         txn.state = TransactionState.COMMITTED
+        txn.undo_records.clear()
         self._finish(txn)
         logger.debug("commit txn %d at lsn %d", txn.txn_id, commit_lsn)
 
     def abort(self, txn: Transaction) -> None:
         if txn.state is TransactionState.ABORTED:
             return
+        if txn.state is TransactionState.COMMITTED:
+            raise TransactionError(
+                f"txn {txn.txn_id} has already committed and cannot be rolled back"
+            )
         txn.last_lsn = self.log.append(
             LogRecord(type=LogRecordType.ABORT, txn_id=txn.txn_id, prev_lsn=txn.last_lsn)
         )

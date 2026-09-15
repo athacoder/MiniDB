@@ -11,7 +11,7 @@ from minidb.catalog.catalog import (
     encode_key,
     encode_row,
 )
-from minidb.errors import ExecutionError, PlanError
+from minidb.errors import ExecutionError, PlanError, TransactionAbortedError
 
 
 @pytest.fixture
@@ -349,3 +349,109 @@ def test_a_wrong_file_kind_is_refused(tmp_path):
         kv.put(b"a", b"b")
     with pytest.raises(StorageError, match="not a SQL database"):
         Database(path)
+
+
+# -------------------------------------------------------------- expressions
+
+def test_negative_numbers(db):
+    db.execute("INSERT INTO users VALUES (-5, 'neg', -1, TRUE)")
+    assert db.execute("SELECT age FROM users WHERE id = -5").rows == [[-1]]
+    assert "IndexScanOp" in db.explain("SELECT * FROM users WHERE id = -5")
+    assert db.execute("SELECT id FROM users WHERE id < 0").rows == [[-5]]
+
+
+def test_arithmetic_in_set_select_and_where(db):
+    db.execute("UPDATE users SET age = age + 1 WHERE id = 1")
+    assert db.execute("SELECT age FROM users WHERE id = 1").rows == [[37]]
+    assert db.execute("SELECT age * 2 AS doubled FROM users WHERE id = 2").rows == [[90]]
+    assert db.execute("SELECT id FROM users WHERE age - 40 > 0 ORDER BY id").rows == [[2], [3]]
+    assert db.execute("SELECT 1 + 2 * 3 AS n FROM users WHERE id = 1").rows == [[7]]
+    assert db.execute("SELECT (1 + 2) * 3 AS n FROM users WHERE id = 1").rows == [[9]]
+
+
+def test_integer_division_truncates_toward_zero_and_null_propagates(db):
+    rows = db.execute(
+        "SELECT -7 / 2 AS q, -7 % 2 AS r, 7.0 / 2 AS f, age + 1 AS n FROM users WHERE id = 4"
+    ).rows
+    assert rows == [[-3, -1, 3.5, None]]
+
+
+def test_bad_arithmetic_is_an_execution_error(db):
+    with pytest.raises(ExecutionError, match="division by zero"):
+        db.execute("SELECT id / 0 FROM users")
+    with pytest.raises(ExecutionError, match="cannot apply"):
+        db.execute("SELECT name + 1 FROM users")
+
+
+def test_order_by_a_select_list_alias(db):
+    rows = db.execute(
+        "SELECT name AS who, age * -1 AS negated FROM users WHERE age IS NOT NULL ORDER BY negated"
+    ).rows
+    assert [r[0] for r in rows] == ["grace", "alan", "ada"]
+
+
+def test_values_may_be_constant_expressions_but_not_columns(db):
+    db.execute("INSERT INTO users VALUES (2 + 8, 'ten', 5 * 2, NOT FALSE)")
+    assert db.execute("SELECT age, ok FROM users WHERE id = 10").rows == [[10, True]]
+    with pytest.raises(PlanError, match="no such column"):
+        db.execute("INSERT INTO users VALUES (11, name, 1, TRUE)")
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    ["id > 1 AND id > 'x'", "id = 'abc'", "id < '3'", "id >= NULL", "id = 2.5",
+     "id > 1.5", "id < -0.5", f"id < {2 ** 70}"],
+)
+def test_literals_of_another_type_match_what_a_sequential_scan_returns(db, predicate):
+    """A mixed comparison runs as text in the filter, and text order is not the order
+    the index keeps numbers in ('10' < '3'), so it must never narrow the scan."""
+    db.execute("INSERT INTO users VALUES (10, 'ten', 1, TRUE)")
+    reference_sql = f"SELECT id FROM users WHERE ({predicate}) OR FALSE"
+    assert "SeqScanOp" in db.explain(reference_sql)
+    got = db.execute(f"SELECT id FROM users WHERE {predicate}").rows
+    assert sorted(got) == sorted(db.execute(reference_sql).rows)
+
+
+def test_a_bad_qualified_star_is_rejected_even_after_a_good_item(db):
+    with pytest.raises(PlanError, match="no such table"):
+        db.execute("SELECT id, nope.* FROM users")
+
+
+def test_size_limits_are_reported_as_sql_errors(db):
+    with pytest.raises(ExecutionError, match="row of"):
+        db.execute(f"INSERT INTO users VALUES (50, '{'x' * 2000}', 1, TRUE)")
+    with pytest.raises(ExecutionError, match="out of range"):
+        db.execute(f"INSERT INTO users VALUES ({2 ** 63}, 'big', 1, TRUE)")
+    db.execute("CREATE TABLE k (name TEXT PRIMARY KEY)")
+    with pytest.raises(ExecutionError, match="exceeds the 256-byte limit"):
+        db.execute(f"INSERT INTO k VALUES ('{'k' * 300}')")
+    columns = ", ".join(f"column_with_a_long_name_{i} INTEGER" for i in range(60))
+    with pytest.raises(PlanError, match="too large"):
+        db.execute(f"CREATE TABLE wide ({columns})")
+    assert db.execute("SELECT * FROM users").rowcount == 4
+
+
+# ---------------------------------------------------- explicit transactions
+
+def test_a_create_rolled_back_by_an_explicit_transaction_disappears(tmp_path):
+    with Database(str(tmp_path / "ghost.db")) as db:
+        with pytest.raises(RuntimeError):
+            with db.transaction() as txn:
+                db.execute("CREATE TABLE ghost (id INTEGER PRIMARY KEY)", txn=txn)
+                raise RuntimeError
+        assert db.tables == []
+        with pytest.raises(PlanError, match="no such table"):
+            db.execute("INSERT INTO ghost VALUES (1)")
+        db.execute("CREATE TABLE ghost (id INTEGER PRIMARY KEY)")   # the name is free again
+
+
+def test_a_failed_statement_aborts_its_explicit_transaction(tmp_path):
+    with Database(str(tmp_path / "partial.db")) as db:
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        db.execute("INSERT INTO t VALUES (1)")
+        txn = db.begin()
+        with pytest.raises(ExecutionError, match="duplicate"):
+            db.execute("INSERT INTO t VALUES (7), (1)", txn=txn)
+        with pytest.raises(TransactionAbortedError):
+            db.commit(txn)
+        assert db.execute("SELECT id FROM t").rows == [[1]], "half a statement was committed"

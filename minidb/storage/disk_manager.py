@@ -25,10 +25,15 @@ class DiskManager:
         # swap in os.pread/os.pwrite per-platform if I/O parallelism ever matters.
         self._lock = threading.Lock()
         size = os.fstat(self._fd).st_size
-        if size % PAGE_SIZE != 0:
-            raise CorruptPageError(
-                f"{path}: size {size} is not a multiple of {PAGE_SIZE}"
-            )
+        if size % PAGE_SIZE:
+            # Only allocate_page changes the file's length, so a partial trailing
+            # page is an extension the crash cut short. It held nothing but zeros;
+            # if the log refers to it, recovery allocates it again.
+            whole = size - size % PAGE_SIZE
+            logger.warning("%s: dropping %d bytes of a torn page extension", path, size - whole)
+            os.ftruncate(self._fd, whole)
+            os.fsync(self._fd)
+            size = whole
         self._num_pages = size // PAGE_SIZE
         self._closed = False
 

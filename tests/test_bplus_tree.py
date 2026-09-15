@@ -5,6 +5,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from minidb.errors import BTreeError, DuplicateKeyError
+from minidb.index import bplus_tree
 from minidb.index.bplus_tree import (
     INTERNAL_SLOT_SIZE,
     LEAF_SLOT_SIZE,
@@ -49,9 +50,10 @@ def check_invariants(tree: BPlusTree) -> list[bytes]:
 
             if not is_root:
                 slot = LEAF_SLOT_SIZE if is_leaf else INTERNAL_SLOT_SIZE
-                assert _used(entries, slot) >= MIN_USED, (
-                    f"page {page_id}: {_used(entries, slot)} bytes used is below "
-                    f"minimum occupancy {MIN_USED}"
+                assert _used(entries, slot) >= bplus_tree.MIN_USED, (
+                    f"{'leaf' if is_leaf else 'internal'} page {page_id}: "
+                    f"{_used(entries, slot)} bytes used is below minimum occupancy "
+                    f"{bplus_tree.MIN_USED}"
                 )
             if is_leaf:
                 leaf_depths.append(depth)
@@ -112,8 +114,8 @@ def test_random_insert_delete_sequences_preserve_invariants(tmp_path_factory, op
                 else:
                     with pytest.raises(BTreeError):
                         tree.delete(key)
+            assert check_invariants(tree) == sorted(model)
 
-        assert check_invariants(tree) == sorted(model)
         for key, rid in model.items():
             assert tree.search(key) == rid
     finally:
@@ -225,3 +227,96 @@ def test_tree_survives_reopen(tmp_path):
     assert check_invariants(tree2) == sorted(encode_int_key(i) for i in range(1000))
     assert tree2.search(encode_int_key(742)) == (742, 1)
     dm2.close()
+
+
+# -------------------------------------------------------------- small nodes
+#
+# Shrinking node capacity builds deep trees out of a few thousand keys, which is
+# what it takes to reach the rarer structural paths in a test that runs quickly.
+
+SMALL_CAPACITY = 1200
+
+
+@pytest.fixture
+def small_nodes(monkeypatch):
+    monkeypatch.setattr(bplus_tree, "CAPACITY", SMALL_CAPACITY)
+    monkeypatch.setattr(bplus_tree, "MIN_USED", (SMALL_CAPACITY - 2 * bplus_tree.MAX_ENTRY) // 2)
+
+
+def _root(tree):
+    page = tree.bpm.fetch_page(tree.root_page_id)
+    try:
+        return page.page_type, _decode(page)
+    finally:
+        tree.bpm.unpin_page(tree.root_page_id, is_dirty=False)
+
+
+def test_a_borrow_that_lengthens_a_separator_splits_a_full_parent(tmp_path, small_nodes):
+    """Borrowing rewrites the parent's separator, and with variable-length keys the
+    new one can be longer. A nearly full parent then has to split — during a delete."""
+    tree, dm = make_tree(tmp_path, frames=256)
+    try:
+        n = 0
+        while True:   # short sequential keys, until the root is internal and nearly full
+            tree.insert(encode_int_key(n), (n, 0))
+            n += 1
+            kind, entries = _root(tree)
+            if kind == PageType.BTREE_INTERNAL and \
+                    _used(entries, INTERNAL_SLOT_SIZE) > SMALL_CAPACITY - 200:
+                break
+
+        # The second leaf's right sibling starts at `sep`. Put a long key just after
+        # it, then drain the second leaf until it borrows that sibling's first entry.
+        sep = entries[1][0]
+        long_key = sep + b"\xff" * (MAX_KEY_SIZE - len(sep))
+        tree.insert(long_key, (0, 1))
+        start, stop = decode_int_key(entries[0][0]), decode_int_key(sep)
+        live = {encode_int_key(k) for k in range(n)} | {long_key}
+        for k in range(start, start + 25):
+            tree.delete(encode_int_key(k))
+            live.discard(encode_int_key(k))
+            nearby = [key for key in live if start <= decode_int_key(key[:8]) <= stop + 50]
+            assert all(tree.search(key) is not None for key in nearby), \
+                f"a live key became unreachable after deleting {k}"
+
+        _kind, entries = _root(tree)
+        child = tree.bpm.fetch_page(entries[0][1])
+        grew = child.page_type == PageType.BTREE_INTERNAL
+        tree.bpm.unpin_page(entries[0][1], is_dirty=False)
+        assert grew, "the parent never split, so the path under test did not run"
+        assert check_invariants(tree) == sorted(live)
+    finally:
+        dm.close()
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    ops=st.lists(
+        st.tuples(st.booleans(), st.integers(min_value=0, max_value=10_000),
+                  st.sampled_from([2, 8, 64, MAX_KEY_SIZE])),
+        min_size=1,
+        max_size=300,
+    )
+)
+def test_small_nodes_with_mixed_key_sizes_keep_every_invariant(tmp_path_factory, small_nodes, ops):
+    """Long and short keys interleaved are what make node sizes swing, and what
+    stress the byte-based split, borrow and merge thresholds."""
+    tree, dm = make_tree(tmp_path_factory.mktemp("small"), frames=128)
+    model: dict[bytes, tuple[int, int]] = {}
+    try:
+        for is_insert, n, size in ops:
+            if is_insert or not model:
+                key = (n % 1000).to_bytes(2, "big") + b"\x01" * (size - 2)
+                if key not in model:
+                    tree.insert(key, (n % 1000, size))
+                    model[key] = (n % 1000, size)
+            else:
+                key = sorted(model)[n % len(model)]
+                tree.delete(key)
+                del model[key]
+            # After every operation, not only at the end: a later insert can refill
+            # an underfull node and hide the operation that left it that way.
+            assert check_invariants(tree) == sorted(model)
+        assert all(tree.search(key) == rid for key, rid in model.items())
+    finally:
+        dm.close()

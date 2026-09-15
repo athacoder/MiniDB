@@ -10,16 +10,20 @@ The rule set, stated as the concrete conditions the code actually checks:
       bounds are inclusive and OR is never pushed down, so the filter is what
       makes a narrowed scan exact rather than merely close.
   R3  Each JOIN becomes a left-deep NestedLoopJoinOp with its ON predicate.
-  R4  ORDER BY sorts before projection, so it may name any base column, not only
-      a selected one. LIMIT applies last.
+      A literal only bounds the scan when it compares the way the index orders
+      keys: a number against a numeric key, text against a text key. A mixed
+      comparison ('10' < 3) runs as text in the filter, and text order is not the
+      order the index keeps numbers in, so narrowing by it would drop rows.
+  R4  ORDER BY sorts before projection, so it may name any base column — or,
+      failing that, an alias from the select list. LIMIT applies last.
 
 Cost-based planning — choosing between these using row-count estimates — is the
 Tier 3 upgrade; every rule here is a fixed if/else.
 """
 import logging
 
-from ..catalog.catalog import Column, DataType
-from ..errors import PlanError
+from ..catalog.catalog import Column, DataType, coerce
+from ..errors import ExecutionError, PlanError
 from .ast import (
     BinaryExpr,
     ColumnRef,
@@ -78,15 +82,35 @@ def _column_against_literal(expr, column: str, alias: str | None):
     return op, right.value
 
 
+def _seekable(dtype: DataType, value) -> bool:
+    """Whether comparing the key with this literal follows the index's own order."""
+    if isinstance(value, bool):
+        return dtype is DataType.BOOLEAN
+    if isinstance(value, (int, float)):
+        return dtype in (DataType.INTEGER, DataType.FLOAT)
+    if isinstance(value, str):
+        return dtype is DataType.TEXT
+    return False   # NULL: a comparison with it is never true, so there is nothing to seek
+
+
 def _scan_for(table, alias: str | None, where) -> Operator:
     """R1: index scan when the key column is constrained, else a sequential scan."""
-    key_column = table.schema.columns[table.schema.key_column].name
+    key = table.schema.columns[table.schema.key_column]
+    key_column = key.name
     low = high = None
     for conjunct in conjuncts(where):
         match = _column_against_literal(conjunct, key_column, alias)
         if match is None:
             continue
         op, value = match
+        if not _seekable(key.type, value):
+            continue
+        try:
+            # An INTEGER key with a fractional bound truncates toward zero, which
+            # still yields a superset of the matching keys; the filter trims it.
+            value = coerce(key.type, value)
+        except ExecutionError:
+            continue   # out of the key type's range; the filter alone decides
         if op == "=":
             logger.debug("index point lookup on %s.%s", table.name, key_column)
             return IndexScanOp(table, alias, low=value, high=value)
@@ -120,6 +144,20 @@ def plan(statement, catalog) -> Operator:
     raise PlanError(f"cannot plan {type(statement).__name__}")
 
 
+def _order_key(statement: SelectStmt, desc):
+    """ORDER BY names a column of the FROM tables, or else an alias from the select list."""
+    ref = statement.order_by
+    try:
+        desc.resolve(ref)
+        return ref
+    except PlanError:
+        if ref.table is None:
+            for item in statement.items:
+                if item.alias is not None and item.alias.lower() == ref.name.lower():
+                    return item.expr
+        raise
+
+
 def _plan_select(statement: SelectStmt, catalog) -> Operator:
     table = catalog.get(statement.table)
     node: Operator = _scan_for(
@@ -134,7 +172,7 @@ def _plan_select(statement: SelectStmt, catalog) -> Operator:
         node = FilterOp(node, statement.where)
 
     if statement.order_by is not None:                            # R4
-        node = SortOp(node, node.desc.resolve(statement.order_by), statement.order_desc)
+        node = SortOp(node, _order_key(statement, node.desc), statement.order_desc)
 
     node = ProjectOp(node, statement.items)
 

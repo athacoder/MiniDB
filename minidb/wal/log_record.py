@@ -5,17 +5,24 @@ range that changed on a page, so redo and undo are both a memcpy and neither
 needs to understand what a heap record or a B+Tree node is.
 
     uint32 length        total bytes, so a forward scan can step record to record
+    uint32 crc           CRC32 of every byte after this field
     uint8  type
     uint32 txn_id
     uint64 prev_lsn      previous record of this transaction; 0 ends the chain
     ...    payload       type-specific, see pack()/unpack()
+
+The CRC is what lets recovery tell a torn tail from a real record. Without it a
+half-written UPDATE whose length field survived would unpack into plausible
+nonsense — a zero image at some page and offset — and redo would apply it.
 """
 import struct
+import zlib
 from dataclasses import dataclass, field
 from enum import IntEnum
 
-HEADER_FORMAT = "<IBIQ"
-HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 17
+HEADER_FORMAT = "<IIBIQ"
+HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 21
+_CRC_END = 8                                  # the CRC covers raw[8:]
 
 
 class LogRecordType(IntEnum):
@@ -65,14 +72,20 @@ class LogRecord:
         return b""
 
     def pack(self) -> bytes:
-        payload = self._payload()
-        length = HEADER_SIZE + len(payload)
-        return struct.pack(HEADER_FORMAT, length, int(self.type), self.txn_id, self.prev_lsn) \
-            + payload
+        body = struct.pack("<BIQ", int(self.type), self.txn_id, self.prev_lsn) + self._payload()
+        return struct.pack("<II", _CRC_END + len(body), zlib.crc32(body)) + body
+
+    @staticmethod
+    def is_intact(raw: bytes) -> bool:
+        """True when raw is exactly one record whose checksum still matches."""
+        if len(raw) < HEADER_SIZE:
+            return False
+        length, crc = struct.unpack_from("<II", raw, 0)
+        return length == len(raw) and zlib.crc32(raw[_CRC_END:]) == crc
 
     @classmethod
     def unpack(cls, buf: bytes, lsn: int = 0) -> "LogRecord":
-        length, type_id, txn_id, prev_lsn = struct.unpack_from(HEADER_FORMAT, buf, 0)
+        _length, _crc, type_id, txn_id, prev_lsn = struct.unpack_from(HEADER_FORMAT, buf, 0)
         rec = cls(type=LogRecordType(type_id), txn_id=txn_id, prev_lsn=prev_lsn, lsn=lsn)
         pos = HEADER_SIZE
         if rec.type == LogRecordType.UPDATE:

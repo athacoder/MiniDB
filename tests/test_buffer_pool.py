@@ -96,3 +96,11 @@ def test_wal_hook_is_called_before_a_dirty_page_reaches_disk(pool):
     pool.unpin_page(0, is_dirty=True)
     pool.flush_all()
     assert flushed == [42], "dirty page flushed without flushing its log record first"
+
+
+def test_a_failed_fetch_does_not_leak_a_frame(pool):
+    for _ in range(pool.num_frames + 1):
+        with pytest.raises(PageNotFoundError):
+            pool.fetch_page(10_000)
+    for _ in range(pool.num_frames):   # every frame is still there to be used
+        pool.new_page()

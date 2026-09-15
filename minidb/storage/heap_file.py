@@ -118,14 +118,22 @@ class HeapFile:
             )
         # ponytail: append-only page selection — space freed by deletes in earlier
         # pages is not reused. Add a free-space map if a delete-heavy workload needs it.
-        for page_id in (self._last_page_id, None):
-            if page_id is None:
-                page_id = self._append_page()
+        #
+        # _last_page_id is only a hint. A rolled-back append leaves it naming a page
+        # that was reset to blank and unlinked; inserting there would put rows where
+        # scan() can never reach them. So the tail is re-checked on every insert.
+        for _attempt in range(3):   # stale hint -> rewalk, full tail -> grow, then insert
+            page_id = self._last_page_id
             page = self.bpm.fetch_page(page_id)
-            slot = _insert_into_page(page, data)
+            is_tail = page.page_type == PageType.HEAP and _next_page_id(page) == INVALID_PAGE_ID
+            slot = _insert_into_page(page, data) if is_tail else None
             self.bpm.unpin_page(page_id, is_dirty=slot is not None)
             if slot is not None:
                 return (page_id, slot)
+            if is_tail:
+                self._append_page()
+            else:
+                self._last_page_id = self._walk_to_last()
         raise PageFullError("record did not fit even in a fresh page")
 
     def get_record(self, rid: RID) -> bytes:

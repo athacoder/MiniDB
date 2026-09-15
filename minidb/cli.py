@@ -7,11 +7,15 @@ Statements end at a semicolon and may span several lines. Dot-commands
 the same split sqlite3's shell uses.
 """
 import argparse
+import re
 import sys
 
 from . import __version__
 from .engine import Database, Result
 from .errors import MiniDBError
+from .sql.lexer import tokenize
+
+EXPLAIN = re.compile(r"\s*EXPLAIN\s+", re.IGNORECASE)
 
 BANNER = f"""MiniDB {__version__} — a database engine built from scratch
 Type .help for commands, .exit to quit. Statements end with a semicolon."""
@@ -99,42 +103,76 @@ def dot_command(db: Database, line: str) -> bool:
 
 
 def run_statement(db: Database, sql: str) -> None:
-    stripped = sql.strip().rstrip(";").strip()
-    if not stripped:
+    sql = sql.strip().rstrip(";").strip()
+    if not sql or len(tokenize(sql)) == 1:   # blank, or nothing but a comment
         return
-    if stripped.upper().startswith("EXPLAIN "):
-        print(db.explain(stripped[len("EXPLAIN "):]))
+    explain = EXPLAIN.match(sql)
+    if explain:
+        print(db.explain(sql[explain.end():]))
         return
-    result = db.execute(stripped)
-    print(render(result))
+    print(render(db.execute(sql)))
+
+
+def split_statements(text: str) -> tuple[list[str], str]:
+    """Split text at the semicolons that end statements.
+
+    Returns the complete statements and the unfinished remainder. A semicolon
+    inside a quoted string or a -- comment ends nothing.
+    """
+    statements, start, i, quoted = [], 0, 0, False
+    while i < len(text):
+        ch = text[i]
+        if quoted:
+            quoted = ch != "'"          # a doubled '' closes and at once reopens
+        elif ch == "'":
+            quoted = True
+        elif text.startswith("--", i):
+            newline = text.find("\n", i)
+            if newline < 0:
+                break
+            i = newline
+        elif ch == ";":
+            statements.append(text[start:i])
+            start = i + 1
+        i += 1
+    return statements, text[start:]
+
+
+def _attempt(action, db: Database, text: str):
+    """Run one command, reporting any failure without ending the session."""
+    try:
+        return action(db, text)
+    except MiniDBError as exc:
+        print(f"error: {exc}")
+    except KeyboardInterrupt:
+        print("interrupted")
+    except Exception as exc:  # noqa: BLE001 - the REPL must survive anything
+        print(f"internal error: {type(exc).__name__}: {exc}")
+    return True
 
 
 def repl(db: Database, stream=sys.stdin, interactive: bool = True) -> None:
-    buffer: list[str] = []
+    pending = ""
     while True:
         if interactive:
-            print("minidb> " if not buffer else "   ...> ", end="", flush=True)
-        line = stream.readline()
+            print("   ...> " if pending.strip() else "minidb> ", end="", flush=True)
+        try:
+            line = stream.readline()
+        except KeyboardInterrupt:   # Ctrl-C abandons the statement being typed
+            pending = ""
+            print()
+            continue
         if not line:
             break
-        stripped = line.strip()
-        if not buffer and stripped.startswith("."):
-            if not dot_command(db, stripped):
+        if not pending.strip() and line.strip().startswith("."):
+            if not _attempt(dot_command, db, line.strip()):
                 break
             continue
-        if not stripped and not buffer:
-            continue
-        buffer.append(line)
-        if ";" not in line:
-            continue   # keep reading; the statement is not finished
-        statement = "".join(buffer)
-        buffer = []
-        try:
-            run_statement(db, statement)
-        except MiniDBError as exc:
-            print(f"error: {exc}")
-        except Exception as exc:  # noqa: BLE001 - the REPL must survive anything
-            print(f"internal error: {type(exc).__name__}: {exc}")
+        statements, pending = split_statements(pending + line)
+        for sql in statements:
+            _attempt(run_statement, db, sql)
+    if pending.strip():
+        _attempt(run_statement, db, pending)   # input ended without a final semicolon
     if interactive:
         print()
 
@@ -146,7 +184,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frames", type=int, default=128, help="buffer pool size")
     args = parser.parse_args(argv)
 
-    with Database(args.database, frames=args.frames) as db:
+    try:
+        db = Database(args.database, frames=args.frames)
+    except (MiniDBError, OSError) as exc:
+        print(f"error: cannot open {args.database}: {exc}", file=sys.stderr)
+        return 1
+    with db:
         if args.command:
             try:
                 run_statement(db, args.command)

@@ -9,6 +9,7 @@ Predicates follow SQL's three-valued logic: comparing against NULL yields
 unknown, and WHERE keeps a row only when its predicate is definitely true.
 """
 import logging
+import math
 from dataclasses import dataclass, field
 
 from ..catalog.catalog import DataType, Table, coerce
@@ -50,6 +51,10 @@ class RowDesc:
         return RowDesc(self.columns + other.columns)
 
 
+_NO_COLUMNS = RowDesc()
+_EMPTY_ROW = Row([])
+
+
 # --------------------------------------------------------------- evaluation
 
 def _compare(op: str, left, right) -> bool | None:
@@ -74,6 +79,31 @@ def _compare(op: str, left, right) -> bool | None:
     raise PlanError(f"unsupported operator {op!r}")
 
 
+ARITHMETIC = {"+", "-", "*", "/", "%"}
+
+
+def _arithmetic(op: str, left, right):
+    if left is None or right is None:
+        return None
+    if isinstance(left, (str, bool)) or isinstance(right, (str, bool)):
+        raise ExecutionError(f"cannot apply {op} to {left!r} and {right!r}")
+    if op == "+":
+        return left + right
+    if op == "-":
+        return left - right
+    if op == "*":
+        return left * right
+    if right == 0:
+        raise ExecutionError("division by zero")
+    if isinstance(left, int) and isinstance(right, int):
+        # SQL truncates integer division toward zero; Python's // floors instead.
+        quotient = abs(left) // abs(right)
+        if (left < 0) != (right < 0):
+            quotient = -quotient
+        return quotient if op == "/" else left - right * quotient
+    return left / right if op == "/" else math.fmod(left, right)
+
+
 def evaluate(expr, row: Row, desc: RowDesc):
     if isinstance(expr, Literal):
         return expr.value
@@ -86,6 +116,8 @@ def evaluate(expr, row: Row, desc: RowDesc):
         value = evaluate(expr.operand, row, desc)
         if expr.op == "NOT":
             return None if value is None else not value
+        if expr.op == "-":
+            return _arithmetic("-", 0, value)
         raise PlanError(f"unsupported unary operator {expr.op!r}")
     if isinstance(expr, BinaryExpr):
         if expr.op == "AND":
@@ -104,6 +136,10 @@ def evaluate(expr, row: Row, desc: RowDesc):
             if right is True:
                 return True
             return None if left is None or right is None else False
+        if expr.op in ARITHMETIC:
+            return _arithmetic(
+                expr.op, evaluate(expr.left, row, desc), evaluate(expr.right, row, desc)
+            )
         return _compare(
             expr.op, evaluate(expr.left, row, desc), evaluate(expr.right, row, desc)
         )
@@ -227,11 +263,12 @@ class ProjectOp(Operator):
         self.exprs, columns = [], []
         for item in items:
             if isinstance(item.expr, Star):
+                before = len(columns)
                 for i, (table, name) in enumerate(child.desc.columns):
                     if item.expr.table is None or (table or "").lower() == item.expr.table.lower():
                         self.exprs.append(("index", i))
                         columns.append((table, name))
-                if item.expr.table is not None and not columns:
+                if item.expr.table is not None and len(columns) == before:
                     raise PlanError(f"no such table in this query: {item.expr.table}")
             else:
                 validate(item.expr, child.desc)
@@ -273,21 +310,19 @@ class NestedLoopJoinOp(Operator):
 
 
 class SortOp(Operator):
-    def __init__(self, child: Operator, key_index: int, descending: bool = False):
+    def __init__(self, child: Operator, key, descending: bool = False):
         super().__init__()
-        self.child, self.key_index, self.descending = child, key_index, descending
+        self.child, self.key, self.descending = child, key, descending
         self.desc = child.desc
+        validate(key, self.desc)
 
     def _produce(self):
-        rows = list(self.child)
+        keyed = [(evaluate(self.key, row, self.desc), row) for row in self.child]
         # NULLs sort last ascending, first descending — one consistent rule, and
         # it keeps None out of Python's comparison operators entirely.
-        rows.sort(
-            key=lambda r: (r.values[self.key_index] is None,
-                           _SortKey(r.values[self.key_index])),
-            reverse=self.descending,
-        )
-        yield from rows
+        keyed.sort(key=lambda pair: (pair[0] is None, _SortKey(pair[0])), reverse=self.descending)
+        for _value, row in keyed:
+            yield row
 
 
 @dataclass(frozen=True)
@@ -327,22 +362,23 @@ class InsertOp(Operator):
         super().__init__()
         self.table, self.column_order, self.rows = table, column_order, rows
         self.desc = RowDesc([(None, "inserted")])
+        for exprs in rows:
+            for expr in exprs:
+                validate(expr, _NO_COLUMNS)   # VALUES has no row for a column name to mean
 
     def _produce(self):
         ncols = len(self.table.schema.columns)
+        targets = self.column_order if self.column_order is not None else list(range(ncols))
         count = 0
-        for literals in self.rows:
-            values = [None] * ncols
-            targets = self.column_order if self.column_order is not None else list(range(ncols))
-            if len(literals) != len(targets):
+        for exprs in self.rows:
+            if len(exprs) != len(targets):
                 raise ExecutionError(
                     f"table {self.table.name!r} expects {len(targets)} values, "
-                    f"got {len(literals)}"
+                    f"got {len(exprs)}"
                 )
-            for position, expr in zip(targets, literals):
-                if not isinstance(expr, Literal):
-                    raise ExecutionError("INSERT values must be literals")
-                values[position] = expr.value
+            values = [None] * ncols
+            for position, expr in zip(targets, exprs):
+                values[position] = evaluate(expr, _EMPTY_ROW, _NO_COLUMNS)
             self.table.insert(values)
             count += 1
         yield Row([count])

@@ -5,7 +5,12 @@ import time
 import pytest
 
 from minidb import MiniDBKV
-from minidb.errors import DeadlockError, LockTimeoutError, TransactionAbortedError
+from minidb.errors import (
+    DeadlockError,
+    LockTimeoutError,
+    TransactionAbortedError,
+    TransactionError,
+)
 from minidb.txn.lock_manager import LockManager, LockMode
 from minidb.txn.transaction import Transaction, TransactionState
 
@@ -186,3 +191,53 @@ def test_locks_are_released_on_commit_and_abort(tmp_path):
         kv.abort(t2)
         assert t2.locks == set()
         assert kv.get(b"k") == b"v2"
+
+
+# -------------------------------------------------------- lifecycle misuse
+
+def test_aborting_a_committed_transaction_is_refused(tmp_path):
+    with MiniDBKV(str(tmp_path / "late.db")) as kv:
+        txn = kv.begin()
+        kv.put(b"a", b"1", txn=txn)
+        kv.commit(txn)
+        with pytest.raises(TransactionError, match="already committed"):
+            kv.abort(txn)
+        assert kv.get(b"a") == b"1", "abort after commit rolled back committed data"
+
+
+def test_a_finished_transaction_cannot_read_and_so_cannot_leak_locks(tmp_path):
+    with MiniDBKV(str(tmp_path / "leak.db"), lock_timeout_ms=100) as kv:
+        kv.put(b"a", b"1")
+        txn = kv.begin()
+        kv.commit(txn)
+        with pytest.raises(TransactionAbortedError):
+            kv.get(b"a", txn=txn)
+        kv.put(b"b", b"2")    # would time out had that read kept its locks
+
+
+def test_a_read_outside_a_transaction_never_sees_uncommitted_data(tmp_path):
+    with MiniDBKV(str(tmp_path / "iso.db"), lock_timeout_ms=100) as kv:
+        kv.put(b"x", b"committed")
+        writer = kv.begin()
+        kv.put(b"x", b"uncommitted", txn=writer)
+        with pytest.raises(LockTimeoutError):
+            kv.get(b"x")              # waits for the writer rather than reading its change
+        kv.commit(writer)
+        assert kv.get(b"x") == b"uncommitted"
+        assert not kv.locks._table, "a read kept its locks after returning"
+
+
+def test_a_failed_write_aborts_the_transaction_it_ran_in(tmp_path):
+    with MiniDBKV(str(tmp_path / "stmt.db"), lock_timeout_ms=100) as kv:
+        kv.put(b"x", b"0")
+        blocker = kv.begin()
+        kv.put(b"x", b"blocker", txn=blocker)
+
+        txn = kv.begin()
+        with pytest.raises((LockTimeoutError, DeadlockError)):
+            kv.put(b"y", b"half", txn=txn)
+        assert txn.state is TransactionState.ABORTED
+        with pytest.raises(TransactionAbortedError):
+            kv.put(b"z", b"1", txn=txn)
+        kv.abort(blocker)
+        assert kv.get(b"y") is None
