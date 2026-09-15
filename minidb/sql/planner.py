@@ -16,6 +16,10 @@ The rule set, stated as the concrete conditions the code actually checks:
       order the index keeps numbers in, so narrowing by it would drop rows.
   R4  ORDER BY sorts before projection, so it may name any base column — or,
       failing that, an alias from the select list. LIMIT applies last.
+  R5  Any aggregate in the select list or ORDER BY, or a GROUP BY, puts an
+      AggregateOp between the filter and the sort. Past it only grouped columns
+      and aggregate results exist, so a bare column that is not grouped is an
+      error rather than a value taken from an arbitrary row of its group.
 
 Cost-based planning — choosing between these using row-count estimates — is the
 Tier 3 upgrade; every rule here is a fixed if/else.
@@ -30,15 +34,20 @@ from .ast import (
     CreateTableStmt,
     DeleteStmt,
     DropTableStmt,
+    FuncCall,
     InsertStmt,
+    IsNullExpr,
     Literal,
     SelectItem,
     SelectStmt,
     Star,
+    UnaryExpr,
     UpdateStmt,
 )
 from .executor import (
+    AggregateOp,
     DDLOp,
+    find_aggregates,
     DeleteOp,
     FilterOp,
     IndexScanOp,
@@ -145,20 +154,52 @@ def plan(statement, catalog) -> Operator:
 
 
 def _order_key(statement: SelectStmt, desc):
-    """ORDER BY names a column of the FROM tables, or else an alias from the select list."""
-    ref = statement.order_by
-    try:
-        desc.resolve(ref)
-        return ref
-    except PlanError:
-        if ref.table is None:
+    """ORDER BY is an expression over the FROM tables, or else an alias from the
+    select list. A column of the tables wins over an alias of the same name."""
+    key = statement.order_by
+    if isinstance(key, ColumnRef) and key.table is None:
+        try:
+            desc.resolve(key)
+        except PlanError:
             for item in statement.items:
-                if item.alias is not None and item.alias.lower() == ref.name.lower():
+                if item.alias is not None and item.alias.lower() == key.name.lower():
                     return item.expr
-        raise
+            raise
+    return key
+
+
+def _bare_columns(expr, found: list) -> list:
+    """Column references outside any aggregate call."""
+    if isinstance(expr, ColumnRef):
+        found.append(expr)
+    elif isinstance(expr, BinaryExpr):
+        _bare_columns(expr.left, found)
+        _bare_columns(expr.right, found)
+    elif isinstance(expr, (UnaryExpr, IsNullExpr)):
+        _bare_columns(expr.operand, found)
+    return found
+
+
+def _plan_aggregate(statement: SelectStmt, child: Operator, calls, order_key) -> Operator:
+    """R5."""
+    if any(isinstance(item.expr, Star) for item in statement.items):
+        raise PlanError("SELECT * cannot be combined with GROUP BY or aggregate functions")
+    node = AggregateOp(child, statement.group_by, calls)
+    for expr in [item.expr for item in statement.items] + [order_key]:
+        for ref in _bare_columns(expr, []):
+            child.desc.resolve(ref)   # a column that does not exist is still "no such column"
+            try:
+                node.desc.resolve(ref)
+            except PlanError:
+                raise PlanError(
+                    f"column {ref} must appear in GROUP BY or be used in an aggregate function"
+                ) from None
+    return node
 
 
 def _plan_select(statement: SelectStmt, catalog) -> Operator:
+    if statement.where is not None and find_aggregates(statement.where, []):
+        raise PlanError("aggregate functions are not allowed in WHERE")
     table = catalog.get(statement.table)
     node: Operator = _scan_for(
         table, statement.alias, None if statement.joins else statement.where
@@ -171,8 +212,16 @@ def _plan_select(statement: SelectStmt, catalog) -> Operator:
     if statement.where is not None:                               # R2
         node = FilterOp(node, statement.where)
 
-    if statement.order_by is not None:                            # R4
-        node = SortOp(node, _order_key(statement, node.desc), statement.order_desc)
+    order_key = None if statement.order_by is None else _order_key(statement, node.desc)
+
+    calls: list[FuncCall] = []
+    for expr in [item.expr for item in statement.items] + [order_key]:
+        find_aggregates(expr, calls)
+    if calls or statement.group_by:                               # R5
+        node = _plan_aggregate(statement, node, calls, order_key)
+
+    if order_key is not None:                                     # R4
+        node = SortOp(node, order_key, statement.order_desc)
 
     node = ProjectOp(node, statement.items)
 

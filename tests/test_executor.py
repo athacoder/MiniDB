@@ -455,3 +455,70 @@ def test_a_failed_statement_aborts_its_explicit_transaction(tmp_path):
         with pytest.raises(TransactionAbortedError):
             db.commit(txn)
         assert db.execute("SELECT id FROM t").rows == [[1]], "half a statement was committed"
+
+
+# --------------------------------------------------------------- aggregates
+
+def test_aggregates_over_the_whole_table(db):
+    result = db.execute(
+        "SELECT COUNT(*), COUNT(age), SUM(age), AVG(age), MIN(name), MAX(age) FROM users"
+    )
+    assert result.columns == ["count", "count", "sum", "avg", "min", "max"]
+    assert result.rows == [[4, 3, 122, 122 / 3, "ada", 45]]   # NULL ages are skipped
+
+
+def test_aggregates_respect_where_and_take_expressions(db):
+    assert db.execute("SELECT SUM(age * 2) AS doubled FROM users WHERE ok = TRUE").rows == [[154]]
+
+
+def test_aggregates_over_no_rows_still_answer(db):
+    rows = db.execute("SELECT COUNT(*), SUM(age), AVG(age), MAX(age) FROM users WHERE id > 100").rows
+    assert rows == [[0, None, None, None]]
+    assert db.execute("SELECT ok, COUNT(*) FROM users WHERE id > 100 GROUP BY ok").rows == []
+
+
+def test_group_by_ordered_by_an_alias_and_by_an_unselected_aggregate(db):
+    db.execute("INSERT INTO users VALUES (5, 'barbara', 30, TRUE), (6, 'donald', NULL, FALSE)")
+    rows = db.execute("SELECT ok, COUNT(*) AS n, SUM(age) FROM users GROUP BY ok ORDER BY n DESC").rows
+    assert rows == [[True, 3, 107], [False, 2, 45], [None, 1, None]]   # NULLs form one group
+    assert db.execute("SELECT ok FROM users GROUP BY ok ORDER BY COUNT(*)").rows == [
+        [None], [False], [True]
+    ]
+
+
+def test_group_by_over_a_join(db):
+    db.execute("CREATE TABLE orders (oid INTEGER PRIMARY KEY, uid INTEGER, total FLOAT)")
+    db.execute("INSERT INTO orders VALUES (10, 1, 9.5), (11, 1, 4.5), (12, 3, 20.0)")
+    rows = db.execute(
+        "SELECT u.name, COUNT(*) AS placed, SUM(o.total) AS spent FROM users u "
+        "JOIN orders o ON u.id = o.uid GROUP BY u.name ORDER BY spent DESC"
+    ).rows
+    assert rows == [["alan", 1, 20.0], ["ada", 2, 14.0]]
+
+
+def test_explain_shows_the_aggregate_step(db):
+    plan = db.explain("SELECT ok, COUNT(*) FROM users GROUP BY ok").splitlines()
+    assert plan[:3] == ["ProjectOp", "  AggregateOp", "    SeqScanOp on users"]
+
+
+@pytest.mark.parametrize(
+    "sql, message",
+    [
+        ("SELECT name, COUNT(*) FROM users", "must appear in GROUP BY"),
+        ("SELECT age FROM users GROUP BY name", "must appear in GROUP BY"),
+        ("SELECT name FROM users GROUP BY name ORDER BY age", "must appear in GROUP BY"),
+        ("SELECT * FROM users GROUP BY name", r"SELECT \* cannot"),
+        ("SELECT name FROM users WHERE COUNT(*) > 1 GROUP BY name", "not allowed in WHERE"),
+        ("SELECT SUM(COUNT(*)) FROM users", "cannot be nested"),
+        ("SELECT nope, COUNT(*) FROM users GROUP BY nope", "no such column"),
+        ("UPDATE users SET age = COUNT(*)", "not allowed here"),
+    ],
+)
+def test_misused_aggregates_are_plan_errors(db, sql, message):
+    with pytest.raises(PlanError, match=message):
+        db.execute(sql)
+
+
+def test_sum_of_text_is_an_execution_error(db):
+    with pytest.raises(ExecutionError, match="SUM needs numbers"):
+        db.execute("SELECT SUM(name) FROM users")

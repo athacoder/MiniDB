@@ -9,6 +9,7 @@ from minidb.sql.ast import (
     CreateTableStmt,
     DeleteStmt,
     DropTableStmt,
+    FuncCall,
     InsertStmt,
     IsNullExpr,
     Literal,
@@ -214,3 +215,35 @@ def test_arithmetic_precedence_and_unary_minus():
 def test_star_means_every_column_and_also_multiply():
     assert isinstance(parse("SELECT * FROM t").items[0].expr, Star)
     assert parse("SELECT a * 2 FROM t").items[0].expr == BinaryExpr("*", ColumnRef("a"), Literal(2))
+
+
+# --------------------------------------------------------------- aggregates
+
+def test_aggregate_calls_group_by_and_order_by_an_aggregate():
+    stmt = parse(
+        "SELECT dept, COUNT(*), SUM(salary * 2) AS total FROM emp "
+        "GROUP BY dept, emp.region ORDER BY COUNT(*) DESC"
+    )
+    assert stmt.items[1].expr == FuncCall("COUNT", None)
+    assert stmt.items[2].expr == FuncCall("SUM", BinaryExpr("*", ColumnRef("salary"), Literal(2)))
+    assert stmt.items[2].alias == "total"
+    assert stmt.group_by == [ColumnRef("dept"), ColumnRef("region", "emp")]
+    assert stmt.order_by == FuncCall("COUNT", None) and stmt.order_desc
+
+
+def test_function_names_are_case_insensitive():
+    assert parse("SELECT count(x), Max(y) FROM t").items[1].expr == FuncCall("MAX", ColumnRef("y"))
+
+
+@pytest.mark.parametrize(
+    "sql, message",
+    [
+        ("SELECT LENGTH(name) FROM t", "unknown function"),
+        ("SELECT SUM(*) FROM t", r"only COUNT\(\*\)"),
+        ("SELECT COUNT( FROM t", "expected a value or column"),
+        ("SELECT dept FROM t GROUP dept", "expected BY"),
+    ],
+)
+def test_malformed_aggregates_are_parse_errors(sql, message):
+    with pytest.raises(ParseError, match=message):
+        parse(sql)

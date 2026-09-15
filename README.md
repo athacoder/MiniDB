@@ -34,12 +34,12 @@ SQL text  →  Lexer  →  Parser  →  Planner  →  Executor
 | ✅ | **Crash recovery** | ARIES-lite: Analysis → Redo → Undo, with CLRs so recovery is itself recoverable |
 | ✅ | **Transactions** | Strict 2PL, page-level locks, wait-for-graph deadlock detection |
 | ✅ | **Catalog** | System table of schemas, null-bitmap record format, bootstrapped from page 0 |
-| ✅ | **SQL** | `CREATE` / `DROP` / `SELECT` / `INSERT` / `UPDATE` / `DELETE`, `WHERE`, `JOIN`, `ORDER BY`, `LIMIT`, arithmetic |
+| ✅ | **SQL** | `CREATE` / `DROP` / `SELECT` / `INSERT` / `UPDATE` / `DELETE`, `WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, arithmetic, `COUNT` / `SUM` / `AVG` / `MIN` / `MAX` |
 | ✅ | **Planner** | Rule-based: index scan when the key column is constrained, else sequential |
 | ✅ | **Executor** | Volcano/iterator model — `open()` / `next()` / `close()` per operator |
 | ✅ | **CLI** | REPL with `.tables`, `.schema`, `.stats`, and `EXPLAIN` |
 
-**206 tests**, including `hypothesis` property tests for B+Tree invariants and a crash
+**227 tests**, including `hypothesis` property tests for B+Tree invariants and a crash
 harness that kills a real OS process mid-workload.
 
 ## Quick start
@@ -67,6 +67,8 @@ with Database("company.db") as db:
     # ProjectOp
     #   FilterOp
     #     IndexScanOp on employees (id = 2)
+
+    db.execute("SELECT COUNT(*) AS staff, AVG(salary) FROM employees").rows   # [[2, 127500.0]]
 ```
 
 Group statements into one atomic unit:
@@ -194,7 +196,7 @@ These are deliberate stopping points, not oversights:
   locks the index root, so write transactions effectively run one at a time.
 - **Nested-loop join only.** No hash or merge join, and no cost-based planning — the
   planner's rules are fixed if/else.
-- **No aggregates** (`COUNT`, `SUM`, `GROUP BY`), no subqueries, no `ALTER TABLE`.
+- **No `HAVING` or `DISTINCT`**, no subqueries, no `ALTER TABLE`.
 - **No free-page list.** Pages orphaned by a merge or a `DROP TABLE` are not reused.
 - **No fuzzy checkpoints.** A clean shutdown truncates the log, but after a crash recovery
   replays everything written since the last clean shutdown.

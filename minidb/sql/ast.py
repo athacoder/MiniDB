@@ -43,7 +43,19 @@ class IsNullExpr:
     negated: bool = False
 
 
-Expr = Union[Literal, ColumnRef, BinaryExpr, UnaryExpr, IsNullExpr]
+@dataclass(frozen=True)
+class FuncCall:
+    """An aggregate call: COUNT(*), SUM(price * qty), MAX(name) ..."""
+
+    name: str                  # upper case: COUNT SUM AVG MIN MAX
+    arg: "Expr | None"         # None only for COUNT(*)
+
+    def __str__(self) -> str:
+        inner = "*" if self.arg is None else str(self.arg) if isinstance(self.arg, ColumnRef) else "..."
+        return f"{self.name.lower()}({inner})"
+
+
+Expr = Union[Literal, ColumnRef, BinaryExpr, UnaryExpr, IsNullExpr, FuncCall]
 
 
 # -------------------------------------------------------------- statements
@@ -76,9 +88,10 @@ class SelectStmt:
     alias: str | None = None
     joins: list[JoinClause] = field(default_factory=list)
     where: Expr | None = None
-    order_by: ColumnRef | None = None
+    order_by: Expr | None = None
     order_desc: bool = False
     limit: int | None = None
+    group_by: list[ColumnRef] = field(default_factory=list)
 
 
 @dataclass

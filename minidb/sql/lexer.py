@@ -8,7 +8,7 @@ from ..errors import ParseError
 KEYWORDS = {
     "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
     "DELETE", "CREATE", "TABLE", "DROP", "AND", "OR", "NOT", "NULL", "ORDER",
-    "BY", "LIMIT", "JOIN", "INNER", "ON", "AS", "ASC", "DESC", "TRUE", "FALSE",
+    "BY", "LIMIT", "JOIN", "INNER", "ON", "AS", "ASC", "DESC", "TRUE", "FALSE", "GROUP",
     "PRIMARY", "KEY", "IS", "INTEGER", "INT", "FLOAT", "TEXT", "BOOLEAN",
 }
 

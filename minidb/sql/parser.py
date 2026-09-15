@@ -2,7 +2,7 @@
 
     statement    := select | insert | update | delete | create | drop
     select       := SELECT select_list FROM table (join)* (WHERE expr)?
-                    (ORDER BY column (ASC|DESC)?)? (LIMIT n)?
+                    (GROUP BY column (, column)*)? (ORDER BY expr (ASC|DESC)?)? (LIMIT n)?
     join         := (INNER)? JOIN table ON expr
     insert       := INSERT INTO table ( (cols) )? VALUES (vals) (, (vals))*
     update       := UPDATE table SET assignments (WHERE expr)?
@@ -18,7 +18,8 @@
     additive       := multiplicative ((+ | -) multiplicative)*
     multiplicative := unary ((* | / | %) unary)*
     unary          := (- | +) unary | primary
-    primary        := literal | column_ref | ( or_expr )
+    primary        := literal | aggregate | column_ref | ( or_expr )
+    aggregate      := (COUNT | SUM | AVG | MIN | MAX) ( expr ) | COUNT ( * )
 """
 from ..errors import ParseError
 from .ast import (
@@ -28,6 +29,7 @@ from .ast import (
     CreateTableStmt,
     DeleteStmt,
     DropTableStmt,
+    FuncCall,
     InsertStmt,
     IsNullExpr,
     JoinClause,
@@ -42,6 +44,7 @@ from .ast import (
 from .lexer import Token, TokenType, tokenize
 
 COMPARISONS = {"=", "<>", "!=", "<", "<=", ">", ">="}
+AGGREGATES = {"COUNT", "SUM", "AVG", "MIN", "MAX"}
 TYPE_KEYWORDS = {"INTEGER", "INT", "FLOAT", "TEXT", "BOOLEAN"}
 
 
@@ -140,10 +143,17 @@ class Parser:
 
         where = self._expr() if self._match(TokenType.KEYWORD, "WHERE") else None
 
+        group_by = []
+        if self._match(TokenType.KEYWORD, "GROUP"):
+            self._expect(TokenType.KEYWORD, "BY")
+            group_by.append(self._column_ref())
+            while self._match(TokenType.PUNCT, ","):
+                group_by.append(self._column_ref())
+
         order_by, order_desc = None, False
         if self._match(TokenType.KEYWORD, "ORDER"):
             self._expect(TokenType.KEYWORD, "BY")
-            order_by = self._column_ref()
+            order_by = self._expr()
             if self._match(TokenType.KEYWORD, "DESC"):
                 order_desc = True
             else:
@@ -156,7 +166,10 @@ class Parser:
                 raise ParseError(f"LIMIT must be a whole number, got {token.value}")
             limit = int(token.value)
 
-        return SelectStmt(items, table, alias, joins, where, order_by, order_desc, limit)
+        return SelectStmt(
+            items, table, alias, joins, where,
+            order_by=order_by, order_desc=order_desc, limit=limit, group_by=group_by,
+        )
 
     def _select_item(self) -> SelectItem:
         if self._match(TokenType.PUNCT, "*"):
@@ -371,11 +384,31 @@ class Parser:
         if token.type is TokenType.KEYWORD and token.value in ("TRUE", "FALSE", "NULL"):
             self._advance()
             return Literal(None if token.value == "NULL" else token.value == "TRUE")
+        if token.type is TokenType.IDENT and self.tokens[self.pos + 1].value == "(":
+            return self._function_call()
         if token.type is TokenType.IDENT:
             return self._column_ref()
         raise ParseError(
             f"expected a value or column but found {token} at position {token.position}"
         )
+
+    def _function_call(self) -> FuncCall:
+        token = self._advance()
+        name = token.value.upper()
+        if name not in AGGREGATES:
+            raise ParseError(
+                f"unknown function {token.value!r} at position {token.position}; "
+                f"supported: {', '.join(sorted(AGGREGATES))}"
+            )
+        self._expect(TokenType.PUNCT, "(")
+        if self._match(TokenType.PUNCT, "*"):
+            if name != "COUNT":
+                raise ParseError(f"{name}(*) is not valid; only COUNT(*) counts rows")
+            arg = None
+        else:
+            arg = self._expr()
+        self._expect(TokenType.PUNCT, ")")
+        return FuncCall(name, arg)
 
     def _column_ref(self) -> ColumnRef:
         name = self._identifier("a column name")

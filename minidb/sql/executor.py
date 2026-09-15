@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from ..catalog.catalog import DataType, Table, coerce
 from ..errors import ExecutionError, PlanError
 from ..types import RID
-from .ast import BinaryExpr, ColumnRef, IsNullExpr, Literal, Star, UnaryExpr
+from .ast import BinaryExpr, ColumnRef, FuncCall, IsNullExpr, Literal, Star, UnaryExpr
 
 logger = logging.getLogger("minidb.sql")
 
@@ -43,6 +43,14 @@ class RowDesc:
         if len(matches) > 1:
             raise PlanError(f"ambiguous column {ref}; qualify it with a table name")
         return matches[0]
+
+    def resolve_aggregate(self, call: FuncCall) -> int:
+        """Where an AggregateOp below put this call's result."""
+        key = aggregate_key(call)
+        for i, (_table, name) in enumerate(self.columns):
+            if name == key:
+                return i
+        raise PlanError(f"aggregate {call} is not allowed here")
 
     def labels(self) -> list[str]:
         return [name for _table, name in self.columns]
@@ -109,6 +117,8 @@ def evaluate(expr, row: Row, desc: RowDesc):
         return expr.value
     if isinstance(expr, ColumnRef):
         return row.values[desc.resolve(expr)]
+    if isinstance(expr, FuncCall):
+        return row.values[desc.resolve_aggregate(expr)]
     if isinstance(expr, IsNullExpr):
         is_null = evaluate(expr.operand, row, desc) is None
         return (not is_null) if expr.negated else is_null
@@ -169,6 +179,27 @@ def validate(expr, desc: RowDesc) -> None:
         validate(expr.operand, desc)
     elif isinstance(expr, IsNullExpr):
         validate(expr.operand, desc)
+    elif isinstance(expr, FuncCall):
+        desc.resolve_aggregate(expr)
+
+
+def aggregate_key(call: FuncCall) -> str:
+    """The column name an aggregate's result travels under between operators.
+    It starts with '#', which no identifier can, so it never shadows a column."""
+    return f"#{call!r}"
+
+
+def find_aggregates(expr, found: list) -> list:
+    """Every outermost aggregate call in expr, each listed once."""
+    if isinstance(expr, FuncCall):
+        if expr not in found:
+            found.append(expr)
+    elif isinstance(expr, BinaryExpr):
+        find_aggregates(expr.left, found)
+        find_aggregates(expr.right, found)
+    elif isinstance(expr, (UnaryExpr, IsNullExpr)):
+        find_aggregates(expr.operand, found)
+    return found
 
 
 # ---------------------------------------------------------------- operators
@@ -273,9 +304,14 @@ class ProjectOp(Operator):
             else:
                 validate(item.expr, child.desc)
                 self.exprs.append(("expr", item.expr))
-                label = item.alias or (
-                    item.expr.name if isinstance(item.expr, ColumnRef) else "?column?"
-                )
+                if item.alias:
+                    label = item.alias
+                elif isinstance(item.expr, ColumnRef):
+                    label = item.expr.name
+                elif isinstance(item.expr, FuncCall):
+                    label = item.expr.name.lower()   # "count", as Postgres names it
+                else:
+                    label = "?column?"
                 table = item.expr.table if isinstance(item.expr, ColumnRef) else None
                 columns.append((table, label))
         self.desc = RowDesc(columns)
@@ -287,6 +323,73 @@ class ProjectOp(Operator):
                 for kind, payload in self.exprs
             ]
             yield Row(values, row.rid)
+
+
+class _Accumulator:
+    """Running state for one aggregate over one group. Every aggregate ignores NULLs."""
+
+    __slots__ = ("name", "count", "value")
+
+    def __init__(self, name: str):
+        self.name, self.count, self.value = name, 0, None
+
+    def add(self, value) -> None:
+        if value is None:
+            return
+        if self.name in ("SUM", "AVG") and isinstance(value, (str, bool)):
+            raise ExecutionError(f"{self.name} needs numbers, not {value!r}")
+        self.count += 1
+        if self.name in ("SUM", "AVG"):
+            self.value = value if self.value is None else self.value + value
+        elif self.name == "MIN" and (self.value is None or _SortKey(value) < _SortKey(self.value)):
+            self.value = value
+        elif self.name == "MAX" and (self.value is None or _SortKey(self.value) < _SortKey(value)):
+            self.value = value
+
+    def result(self):
+        if self.name == "COUNT":
+            return self.count
+        if self.name == "AVG":
+            return None if self.count == 0 else self.value / self.count
+        return self.value
+
+
+class AggregateOp(Operator):
+    """GROUP BY and aggregate functions.
+
+    Consumes all of its input, then emits one row per group: the grouped columns,
+    then one column per aggregate. With no GROUP BY there is exactly one group even
+    when no rows arrive, because COUNT(*) over nothing is 0, not a missing answer.
+    """
+
+    def __init__(self, child: Operator, group_by: list[ColumnRef], calls: list[FuncCall]):
+        super().__init__()
+        self.child, self.calls = child, calls
+        self.group_positions = [child.desc.resolve(ref) for ref in group_by]
+        for call in calls:
+            if find_aggregates(call.arg, []):
+                raise PlanError(f"aggregate calls cannot be nested: {call}")
+            validate(call.arg, child.desc)
+        self.desc = RowDesc(
+            [child.desc.columns[i] for i in self.group_positions]
+            + [(None, aggregate_key(call)) for call in calls]
+        )
+
+    def _produce(self):
+        # ponytail: hash aggregation holds every group in memory. Sort-based
+        # aggregation over a spilled run is the upgrade if groups outgrow RAM.
+        groups: dict[tuple, list[_Accumulator]] = {}
+        for row in self.child:
+            key = tuple(row.values[i] for i in self.group_positions)
+            accumulators = groups.get(key)
+            if accumulators is None:
+                accumulators = groups[key] = [_Accumulator(c.name) for c in self.calls]
+            for accumulator, call in zip(accumulators, self.calls):
+                accumulator.add(1 if call.arg is None else evaluate(call.arg, row, self.child.desc))
+        if not groups and not self.group_positions:
+            groups[()] = [_Accumulator(c.name) for c in self.calls]
+        for key, accumulators in groups.items():
+            yield Row(list(key) + [a.result() for a in accumulators])
 
 
 class NestedLoopJoinOp(Operator):
@@ -436,7 +539,7 @@ class DDLOp(Operator):
 
 
 __all__ = [
-    "DDLOp", "DeleteOp", "FilterOp", "IndexScanOp", "InsertOp", "LimitOp",
+    "AggregateOp", "DDLOp", "DeleteOp", "FilterOp", "IndexScanOp", "InsertOp", "LimitOp",
     "NestedLoopJoinOp", "Operator", "ProjectOp", "Row", "RowDesc", "SeqScanOp",
     "SortOp", "UpdateOp", "DataType", "evaluate", "holds", "validate",
 ]
