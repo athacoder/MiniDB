@@ -1,5 +1,10 @@
 # MiniDB
 
+[![tests](https://github.com/athacoder/MiniDB/actions/workflows/ci.yml/badge.svg)](https://github.com/athacoder/MiniDB/actions/workflows/ci.yml)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
+![227 tests](https://img.shields.io/badge/tests-227-brightgreen)
+![dependencies: none](https://img.shields.io/badge/engine%20dependencies-none-lightgrey)
+
 A disk-backed relational database engine written from scratch in Python — no SQLite, no
 ORM, no external database libraries. Every layer between "bytes on disk" and "SQL query
 result" is implemented here, including the parts that are easy to skip and hard to get
